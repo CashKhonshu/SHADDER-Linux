@@ -16,8 +16,10 @@ Vice City Pack unlock, and the built-in Trainer Mod Menu — is already bundled!
   Step 2: Double-click Shadder.exe.
   Step 3: Select your legal game_scarlett_master.exe when prompted (or under
           Settings -> Game & Paths).
-  Step 4: (NVIDIA GPUs, once only) Open Tools & Telemetry -> click
-          "Apply NVIDIA 1 GB Shader Heap" (persists in your NVIDIA driver profile).
+  Step 4: (NVIDIA GPUs, once only) On first launch, Shadder.exe automatically
+          prompts you to apply the one-time NVIDIA 1 GB Shader Heap profile
+          (click Yes & accept Windows UAC once — prevents NVIDIA shader crashes
+          and stays saved permanently; also available under Tools & Telemetry).
   Step 5: Open Tools & Telemetry -> click "Pre-Warm & Compile Pipelines" once
           so shaders compile upfront for smooth, stutter-free gameplay.
   Step 6: Pick your Hardware Preset on the Home / Display page (6 GB Laptop,
