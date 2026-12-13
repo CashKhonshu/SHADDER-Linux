@@ -1,69 +1,68 @@
-# SHADDER v9.0
+# SHADDER v10.0 — Next-Gen PC Runtime & Launcher
 
-**SHADDER v9.0** is an optimized Windows Direct3D 12 runtime & portable WPF launcher for running GTA VI cleanly on 6 GB+ GPUs (including RTX 3060 / 4050 / 4060 laptops and desktop NVIDIA / AMD GPUs), built on the `larp-dilih 1.2.4.2` + `larpcity 1.2.x` open-source core with whole-program **Fat LTO** (`codegen-units = 1`).
+**SHADDER v10.0** is a high-performance Windows PC runtime and modern glassmorphic launcher engineered for crisp **>= 720p / 800p internal rendering**, full **DLSS, Intel XeSS 3.0 & AMD FSR 3.1.6** upscaling with **2x / 3x / 4x Multi-Frame Generation** (including RTX 20 & 30 series GPUs), disciplined **6 GB & 8 GB VRAM streaming**, and **Ultimate Edition + Trainer Mod Menu** support out of the box.
 
-> **Download Ready-to-Play Build:** Grab **`SHADDER-v9.0-Windows.zip`** from [**GitHub Releases**](https://github.com/shadder6/SHADDER/releases).
-
----
-
-## Quick Start (4 Steps — Read Before Launching!)
-
-1. **Extract the FULL ZIP first** to a short folder path (for example `C:\SHADDER` or `D:\SHADDER`).
-   - Do **not** run `Shadder.exe` from inside WinRAR, 7-Zip, or Windows Explorer's ZIP preview.
-   - Make sure [Microsoft Visual C++ 2015-2022 Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe) and your latest **NVIDIA / AMD GPU driver** are installed.
-2. **Run `Install-Upscalers.cmd` once** to download official, SHA-256-verified **NVIDIA DLSS 310.9.16**, **AMD FidelityFX FSR 3.1.6**, and **NVIDIA Streamline 2.14.16** directly from NVIDIA's and AMD's official GitHub repositories.
-   - *RTX 20 / 30 users:* Accept Streamline (`Y`), then click **"Install / Update MFG Unlocker"** inside `Shadder.exe` -> *Display & DLSS* for smooth 2x DLSS Frame Generation!
-3. **Open `Shadder.exe`**, browse to your own legally obtained `game_scarlett_master.exe`, and click **PLAY**.
-   - Dual-GPU laptops are handled automatically (`Shadder.exe` registers High Performance dGPU preference and auto-detects NVIDIA vs AMD upscalers).
-4. **First-launch dark screen is normal (1–4 minutes):** On your very first launch, the engine warms core GPU shader pipelines once (progress bar across the top). Do **not** close it — input unlocks automatically at 100%, and every future launch opens in seconds.
-   - *(Optional)* Run **`Precompile-Pipelines.cmd`** once after your first boot to pre-build remaining shader blobs offline.
-
-Read **[HOW-TO-PLAY.txt](HOW-TO-PLAY.txt)** for `F9` / `F10` / `F11` hotkeys and troubleshooting.
-
-> **Asset Policy:** This repository and release ZIP contain **zero copyrighted game files and zero redistributed proprietary upscaler or MFG-Unlocker binaries** (see [`docs/asset-policy.md`](docs/asset-policy.md)). Official upscalers are downloaded directly from NVIDIA / AMD via `Install-Upscalers.cmd`.
+- **Latest Release Download:** https://github.com/shadder6/SHADDER/releases/tag/v10.0
+- **Official Website:** https://shadder6.github.io/website/
+- **Community Discord:** https://discord.gg/wyNFTC5TtH
 
 ---
 
-## Highlights in SHADDER v9.0
+## Key Features in v10.0
 
-### 1. Smooth Native FPS & Anti-Stutter Engine
-- **DirectStorage Oldest-Batch-First + Costliest-First Scheduling (`dstorage.rs`):** Finishes texture streaming batches in exact ring retirement order (`LARP_DSTORAGE_ORDER=oldest`, 6 workers, 48 MB staging) so roads, buildings, and trees stream cleanly while driving fast.
-- **6 GB VRAM Survival (`1950 MB` Stream Budget + `304 MB` Card Copy Slabs + `LARP_WC_KEEP=1` 64 MB + `LARP_PIPELINE_WAIT_MS=8`):** Keeps 6 GB laptops green under `5.0 GB` VRAM with zero WDDM VRAM thrash.
-- **Zero-Visual-Risk GPU Optimizations:** Scoped buffer-copy barriers (`LARP_SCOPED_COPY_BARRIER=1`), batched legacy transitions (`LARP_BATCH_TRANSITIONS=1`), `BindFast` (`LARP_BIND_FAST=1`), `larp-reaper` background COM drops, 32-copy view cache, 85% empty texture-heap release, and Fat LTO.
-
-### 2. Clean Console Visuals & Edge-to-Edge Fullscreen
-- **Zero RGB Night/Water Outlines:** V4 Post-Composite SDR `EdgeFringeScrub` (`postfx.rs`) + Linear-HDR `CAS` `ChromaScrub` (`sharpen.rs`).
-- **Clean Vehicle Shadows & Zero Ghosting:** Uses **DLSS Preset K** by default (cleanest shadows underneath vehicles and zero black car trails), with Preset E & M selectable.
-- **Clean Shadows & All 154 `shader-replace` Files Bundled:** Eliminates grainy vehicle shadows, 16×16 staircase shadows, and NVIDIA stale user-data flickers (`USER_ZERO`).
-- **In-Game `F10` SHADDER v9.0 Menu:** Unlocked live **Resolution** switcher, **Restart game**, and **Exit game** (cleanly wired to `lifecycle::end_title` + `WM_CLOSE` interception so Exit, Restart, Window `X`, and `Alt+F4` never hang).
-
-### 3. Bulletproof Portable Launcher (`Shadder.exe`)
-- **Embedded Artwork:** `hero.jpg`, `svi_icon.png`, and `shadder.ico` are embedded inside `Shadder.exe` and loaded via `MemoryStream` — never renders a black launcher background on any path or PC.
-- **Fresh-PC Guards:** Detects unextracted ZIP runs, auto-detects NVIDIA vs AMD/Intel GPUs and installed upscaler DLLs, offers 1-click `Install-Upscalers.cmd` when missing, and shows clear startup error diagnostics + log viewer if launch fails.
+- **>= 720p / 800p Internal Base Render:** Tuned for sharp `1280x800 -> 1920x1200` (16:10) and `1280x720 -> 1920x1080` (16:9) internal rendering on Quality mode instead of blurry 540p scaling.
+- **All-In-One Upscaling & Multi-Frame Gen:** Supports NVIDIA DLSS (with Auto-INT8 2x/3x/4x MFG on RTX 20/30/40/50 and zero popup overlay), Intel XeSS 3.0 (SR + XeFG + XeLL), and AMD FSR 3.1.6.
+- **HDR-Safe Anti-Flashbang Sharpening:** AMD RCAS & CAS sharpening with strict fp16 radiance clamping to prevent bright sunlit auto-exposure spikes and RGB edge halos.
+- **6 GB / 8 GB Dense-City VRAM Optimization:** Proportional texture category streaming with geometry protection, tightened 6 GB placement caps, 32 MiB D3D12MA texture pools, and `<9 GiB` RT acceleration structure memory minimization.
+- **CPU & Streaming Engine Upgrades:** Hardware BMI2 BC7 texture decoding, `libdeflate 1.27` DirectStorage decompression, longest-first multi-threaded command recording, batched root-UAVs, AVX2 spatial audio DSP, and 95 replacement shaders.
+- **True Glassmorphic In-Game Overlays (~0.01 ms GPU cost):** Alpha-blended F9 Telemetry HUD (Compact & Expanded) and F10 Settings & Controls Menu with zero black corner borders, blended artwork inspector, live key rebinding, live First-Person View (`F7`) + FOV slider, and permanent header-bar `F5 Restart` / `F6 Exit` buttons.
+- **Unlocked Extras & Mod Menu:** Ultimate Edition & Vice City Pack unlocked by default, plus 1-click toggleable Trainer Mod Menu support.
 
 ---
 
-## Building From Source (For Developers)
+## Quickstart & One-Time NVIDIA Driver Setup
 
-### Prerequisites
-- Windows 10/11 (x64)
-- Rust toolchain (see `rust-toolchain.toml`) + Visual Studio Build Tools (MSVC C++ workload)
-- Windows 10/11 SDK (`dxc.exe`)
-- Optional local replacement shaders path via `LARP_SHADERS_DIR`
+1. Download **`SHADDER-v10.0-Windows.zip`** from [GitHub Releases](https://github.com/shadder6/SHADDER/releases/tag/v10.0) and extract it onto an SSD.
+2. Run **`Shadder.exe`** and select your legal `game_scarlett_master.exe`.
+3. **One-Time NVIDIA 1 GB Shader Heap Setup (NVIDIA GPUs only):**
+   - On first launch, **`Shadder.exe` will automatically detect NVIDIA GPUs and prompt you once** to apply the **NVIDIA 1 GB Shader Heap** driver profile (`shadder-v10-engine.exe nvprofile`).
+   - Click **Yes** and accept the Windows Administrator prompt once — this prevents NVIDIA driver shader-heap crashes and persists permanently in your driver profile (you only ever need to do it once; it can also be triggered anytime under **Tools & Telemetry -> Apply NVIDIA 1 GB Shader Heap**).
+4. *(Recommended, one-time)* Click **Pre-Warm & Compile Pipelines** in **Tools & Telemetry** so shaders compile upfront.
+5. Select your hardware preset (`6 GB Laptop`, `8 GB Mid-Range`, or `12 GB+ High-End`) and click **PLAY**.
 
-### Build the Engine
+---
+
+## In-Game Hotkeys
+
+| Key | Action |
+|---|---|
+| `F9` | Cycle Glassmorphic Performance HUD (Off -> Compact -> Expanded) |
+| `F10` | Open / Close Glassmorphic Settings & Controls Menu |
+| `F5` *(inside F10)* | Quick Restart Game cleanly (or click **F5 Restart** in the header bar) |
+| `F6` *(inside F10)* | Quick Exit Game cleanly (or click **F6 Exit** in the header bar) |
+| `F7` | Toggle First-Person View live |
+| `F8` | Cycle Vehicle Camera Auto-Center (`Auto` / `Off` / `On`) |
+| `F11` | Toggle Borderless Fullscreen (16:10 / 16:9 / 21:9) |
+| `[` / `]` | Adjust Mouse Aim Sensitivity live |
+
+---
+
+## Building From Source (Windows x64)
+
+### 1. Build the Rust Engine (`shadder-v10-engine.exe`)
+Requires Rust (see `rust-toolchain.toml`) and MSVC Build Tools (x64):
 ```powershell
 cargo build --release -p larp
 ```
-Output binary: `target\release\larp.exe` (rename to `engine-v4\shadder-v4-engine.exe` for the launcher layout).
+Output binary: `target\release\shadder-v10-engine.exe`
 
-### Build the Portable WPF Launcher
+### 2. Build the WPF Launcher (`Shadder.exe`)
+Requires Windows .NET Framework 4.x (`csc.exe`, built into Windows 10/11):
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\shadder-launcher\build-launcher.ps1
+powershell -ExecutionPolicy Bypass -File shadder-launcher\build-launcher.ps1
 ```
-Output binary: `Shadder.exe`.
 
 ---
 
-## Credits & License
-SHADDER v9.0 builds upon the open-source LARP / CNF / DropItLikeItsHot / larpcity community projects under the GNU General Public License v3.0. See [CREDITS.md](CREDITS.md) and [LICENSE](LICENSE).
+## Legal Notice
+This repository contains source code only. No copyrighted game executables, game assets, or proprietary third-party SDK binaries are included in this repository — users must supply their own legal game files.

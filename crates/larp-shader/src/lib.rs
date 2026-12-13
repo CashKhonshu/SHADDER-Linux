@@ -52,9 +52,9 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxil.rs"),
         include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/loops.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/pairs.rs"),
-        include_str!("emit/buffer_tests.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
@@ -63,9 +63,10 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/host.rs"),
         include_str!("emit/interphigh.rs"),
         include_str!("emit/intersect.rs"),
-        include_str!("emit/levers.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
+        include_str!("emit/meshcounts.rs"),
+        include_str!("emit/meshexact.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/own_bits.rs"),
         include_str!("emit/postfx.rs"),
@@ -92,25 +93,26 @@ pub fn sources() -> &'static [&'static str] {
 }
 
 /// The switches the translation of a shader reads (`LARP_...`): part of
-/// what a kept translation was made with.
+/// what a kept translation was made with. The screen effect options
+/// (`LARP_DEPTH_OF_FIELD`, `LARP_VIGNETTE`, `LARP_DARK_EDGES` and their `F10`
+/// rows) are not among them: the translator reads none of them, `larp-gpu`'s
+/// `shader_cache` takes them from the settings and keys only the programs they change
+/// ([`emit::with_postfx_strips`]).
 pub const SWITCHES: &[&str] = &[
-    "LARP_BARRIER_UAV",
-    "LARP_BFE_NATIVE",
     "LARP_BVH_FENCES",
-    "LARP_COLOUR_GUARD",
+    "LARP_CLASSIFIER_UINT",
+    "LARP_COHERENT_VIEWS",
     "LARP_F16_NATIVE",
-    "LARP_I64_COMPARE_DWORDS",
+    "LARP_HEAP_FIRST_LANE",
     "LARP_INTERP_HIGH_HALF",
-    "LARP_JOIN_EDGES",
-    "LARP_LEGACY_FINITE",
-    "LARP_LEGACY_NEUTRAL",
-    "LARP_LOOP_EXIT",
     "LARP_LOOP_REPORT",
-    "LARP_MAD64_CARRY_DWORDS",
+    "LARP_LOOP_SHAPE",
+    "LARP_LOOP_SHAPE_DEMOTE",
+    "LARP_LOOP_SHAPE_OFF",
     "LARP_MESH_EDGE_FLAGS",
-    "LARP_MINMAX_NONZERO",
-    "LARP_MOVREL_WATERFALL",
+    "LARP_MESH_EXACT",
+    "LARP_NO_LIVE_QUADS",
+    "LARP_PLAIN_INTS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
-    "LARP_TILE_BALANCE_CAP",
 ];

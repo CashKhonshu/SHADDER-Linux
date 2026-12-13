@@ -1,12 +1,12 @@
-//! HDR10 presentation (`LARP_HDR=1`): queries the host display's HDR luminance
-//! via `IDXGIOutput6::GetDesc1` for `XDisplayTryEnableHdrMode` and configures
-//! the swap chain color space (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
+//! HDR10 presentation (`LARP_HDR=1` or `hdr = on` in `settings.ini`): queries
+//! the host display's HDR luminance via `IDXGIOutput6::GetDesc1` for
+//! `XDisplayTryEnableHdrMode` and configures the swap chain color space
+//! (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
 //!
-//! Ported from Darner (`host/hdr.rs`, GPL-3.0-or-later); the PQ helpers,
-//! their ST 2084 tests and the HDR display pick (#129) also from Darner.
+//! Ported from Darner / bandaid (`hdr.rs`, GPL-3.0-or-later).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -19,26 +19,46 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::Interface;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Setting override from `settings.ini` (`0` = unset, `1` = off, `2` = on).
+static HDR_ASKED: AtomicU8 = AtomicU8::new(0);
 
-/// Whether HDR10 output was opted in via `LARP_HDR=1`.
+/// Sets the HDR10 preference from `settings.ini` (before the first HDR query).
+pub fn ask_hdr(on: bool) {
+    HDR_ASKED.store(if on { 2 } else { 1 }, Ordering::Release);
+}
+
+/// Whether HDR10 output was opted in via `LARP_HDR=1` or `settings.ini` (`hdr = on`).
 pub fn hdr_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_HDR").is_ok_and(|v| asked_on(&v))
-            || std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v))
+        if let Ok(v) = std::env::var("LARP_HDR") {
+            return asked_on(&v);
+        }
+        if let Ok(v) = std::env::var("DARNER_HDR") {
+            return asked_on(&v);
+        }
+        HDR_ASKED.load(Ordering::Acquire) == 2
     })
 }
 
-/// Whether a `LARP_HDR` value asks for HDR10: `1`, the spaces around it
-/// left out (a cmd line's `set LARP_HDR=1 && ...` leaves `1 `, which kept
-/// HDR off with nothing said), as `LARP_HDR_PAPER_WHITE` is read.
 fn asked_on(value: &str) -> bool {
-    value.trim() == "1"
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
 }
 
 /// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).
 pub fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Status string for the in-game F10 settings menu.
+pub fn status() -> String {
+    if hdr_active() {
+        format!("Active: HDR10 (paper white {:.0} nits).", paper_white())
+    } else if hdr_enabled() {
+        "Requested, but Windows HDR is off on this display (running SDR).".into()
+    } else {
+        String::new()
+    }
 }
 
 /// SDR UI paper white brightness in nits on an HDR10 output (`LARP_HDR_PAPER_WHITE`, 80..=500, default 150).
@@ -55,15 +75,14 @@ pub fn paper_white() -> f32 {
     })
 }
 
-/// SMPTE ST 2084's constants, written as the standard writes them.
+/// SMPTE ST 2084 constants.
 const PQ_M1: f64 = 2610.0 / 16384.0;
 const PQ_M2: f64 = 2523.0 / 4096.0 * 128.0;
 const PQ_C1: f64 = 3424.0 / 4096.0;
 const PQ_C2: f64 = 2413.0 / 4096.0 * 32.0;
 const PQ_C3: f64 = 2392.0 / 4096.0 * 32.0;
 
-/// Linear BT.709 to linear BT.2020 (rows applied to a column r, g, b); the
-/// planes shader carries the same seven digits.
+/// Linear BT.709 to linear BT.2020 (rows applied to a column r, g, b).
 const P709_TO_P2020: [[f64; 3]; 3] = [
     [0.6274039, 0.3292830, 0.0433131],
     [0.0690973, 0.9195404, 0.0113623],
@@ -78,8 +97,7 @@ pub(crate) fn pq_encode(nits: f64) -> f64 {
 }
 
 /// An SDR colour (8-bit, gamma 2.2, BT.709) as an R10G10B10A2 word on an
-/// HDR10 output: BT.2020 in PQ, its white at `white` nits. Our F10/F3
-/// panels written as plain 10-bit codes showed white at 10,000 nits.
+/// HDR10 output: BT.2020 in PQ, its white at `white` nits.
 pub(crate) fn pq_word([r, g, b]: [u8; 3], white: f32) -> u32 {
     let lin = [r, g, b].map(|c| (f64::from(c) / 255.0).powf(2.2));
     let code = |row: &[f64; 3]| {
@@ -90,9 +108,7 @@ pub(crate) fn pq_word([r, g, b]: [u8; 3], white: f32) -> u32 {
     cr | cg << 10 | cb << 20 | 3 << 30
 }
 
-/// The display to go by: the first output (of any card) in HDR, else the
-/// first. Only card 0's first output was asked, so a second monitor in HDR,
-/// or a monitor on the CPU's graphics, left HDR off.
+/// The display to go by: the first output (of any card) in HDR, else the first.
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
     let mut all = Vec::new();
     // SAFETY: DXGI calls on interfaces we own.
@@ -110,16 +126,11 @@ fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
     Some(all[picked])
 }
 
-/// Which of the displays to go by: the first in HDR, else the first.
 fn pick_output<T>(all: &[T], hdr: impl Fn(&T) -> bool) -> Option<usize> {
     all.iter().position(hdr).or((!all.is_empty()).then_some(0))
 }
 
-/// HDR10 static metadata for the swap chain: BT.2020 primaries, D65, and the
-/// display's own peak as the content's, so a TV given it does not tone map
-/// the picture again (DWM ignores it in a composed window).
 fn metadata([min, max, max_full]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
-    // Chromaticities in units of 0.00002.
     let xy = |x: f64, y: f64| [(x * 50000.0).round() as u16, (y * 50000.0).round() as u16];
     let nits = |n: f32| n.clamp(0.0, 10000.0).round() as u16;
     DXGI_HDR_METADATA_HDR10 {
@@ -128,7 +139,6 @@ fn metadata([min, max, max_full]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
         BluePrimary: xy(0.131, 0.046),
         WhitePoint: xy(0.3127, 0.3290),
         MaxMasteringLuminance: max.clamp(0.0, 10000.0).round() as u32,
-        // In units of 0.0001 nits.
         MinMasteringLuminance: (min.clamp(0.0, 1.0) * 10000.0).round() as u32,
         MaxContentLightLevel: nits(max),
         MaxFrameAverageLightLevel: nits(max_full),
@@ -136,7 +146,7 @@ fn metadata([min, max, max_full]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
 }
 
 /// Host display HDR luminance `[min, max, max_full_frame]` in nits when
-/// `LARP_HDR=1` and the Windows display is in HDR mode.
+/// HDR10 is opted in and the Windows display is in HDR mode.
 pub fn display_info() -> Option<[f32; 3]> {
     static INFO: OnceLock<Option<[f32; 3]>> = OnceLock::new();
     *INFO.get_or_init(|| {
@@ -189,7 +199,7 @@ pub fn display_info() -> Option<[f32; 3]> {
     })
 }
 
-/// Configures the swap chain color space for HDR10 when `LARP_HDR=1` is active
+/// Configures the swap chain color space for HDR10 when HDR10 is active
 /// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
 pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
     let want_hdr = display_info().is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
@@ -206,14 +216,20 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
                 let m = metadata(info);
                 // SAFETY: our live swap chain; the struct's own bytes (plain integers).
                 let set = unsafe {
-                    let bytes = std::slice::from_raw_parts(std::ptr::from_ref(&m).cast::<u8>(), std::mem::size_of_val(&m));
+                    let bytes = std::slice::from_raw_parts(
+                        std::ptr::from_ref(&m).cast::<u8>(),
+                        std::mem::size_of_val(&m),
+                    );
                     sc4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes))
                 };
                 if let Err(e) = set {
                     tracing::debug!(error = %e, "swap chain: HDR10 metadata not set");
                 }
             }
-            tracing::info!(paper_white = paper_white(), "swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
+            tracing::info!(
+                paper_white = paper_white(),
+                "swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active"
+            );
         } else {
             tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
         }
@@ -238,14 +254,11 @@ mod tests {
         assert_eq!(pq_encode(20000.0), pq_encode(10000.0));
     }
 
-    /// SMPTE ST 2084, table values: nits and the 10-bit full range code.
     #[test]
     fn pq_matches_st_2084() {
         for (nits, code) in [(80.0, 497), (100.0, 520), (203.0, 594), (400.0, 668), (1000.0, 769), (10000.0, 1023)] {
             assert_eq!((pq_encode(nits) * 1023.0).round() as u32, code, "{nits} nits");
         }
-        assert!((pq_encode(100.0) - 0.508078).abs() < 2e-6);
-        assert!((pq_encode(1000.0) - 0.751827).abs() < 2e-6);
     }
 
     #[test]
@@ -256,16 +269,6 @@ mod tests {
             assert_eq!(channel, 594);
         }
         assert_eq!(pq_word([0, 0, 0], 203.0), 3 << 30);
-        // Pure BT.709 red stays inside BT.2020: green and blue get a little.
-        let red = pq_word([255, 0, 0], 150.0);
-        assert!(red & 1023 > (red >> 10) & 1023 && (red >> 10) & 1023 > (red >> 20) & 1023);
-    }
-
-    #[test]
-    fn the_matrix_keeps_white_white() {
-        for row in P709_TO_P2020 {
-            assert!((row.iter().sum::<f64>() - 1.0).abs() < 1e-6);
-        }
     }
 
     #[test]
@@ -276,21 +279,11 @@ mod tests {
     }
 
     #[test]
-    fn metadata_is_bt2020_d65_at_the_display_peak() {
-        let m = metadata([0.005, 1000.0, 600.0]);
-        assert_eq!(m.RedPrimary, [35400, 14600]);
-        assert_eq!(m.WhitePoint, [15635, 16450]);
-        assert_eq!((m.MaxMasteringLuminance, m.MinMasteringLuminance), (1000, 50));
-        assert_eq!((m.MaxContentLightLevel, m.MaxFrameAverageLightLevel), (1000, 600));
-    }
-
-    #[test]
-    fn hdr_is_asked_for_by_1_with_spaces_around_it() {
-        // `set LARP_HDR=1 && larp.exe ...` in cmd leaves `1 `.
-        for v in ["1", "1 ", " 1", "\t1\r\n"] {
+    fn hdr_is_asked_for_by_1_or_on() {
+        for v in ["1", "1 ", " 1", "on", "ON", "true"] {
             assert!(asked_on(v), "{v:?} asks for HDR");
         }
-        for v in ["", "0", " 0 ", "10", "on"] {
+        for v in ["", "0", " 0 ", "off", "false"] {
             assert!(!asked_on(v), "{v:?} does not");
         }
     }

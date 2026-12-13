@@ -36,6 +36,7 @@
 //!             row (of a packed pair), u8 parameter slot, u8 flags (bit 0
 //!             flat, 1 linear, 3 fp16, 4 fp16 packed); E+0x124 u32 count
 //!     E+0x134 u32 SPI_PS_INPUT_ADDR, E+0x138 u32 DB_SHADER_CONTROL
+//!     E+0x13c u32 CB_SHADER_MASK (four channel bits per logical MRT)
 //!     E+0x148 u32 export patch size (dwords), E+0x14c 8 patches, one per
 //!             MRT: u32 code offset (dwords, -1 none), then the export code
 //!             for each color format in 10 slots of 10 dwords (ZERO, 32_R,
@@ -104,6 +105,7 @@ const PS_INPUTS: usize = 0x24;
 const PS_INPUT_COUNT: usize = 0x124;
 const PS_INPUT_ADDR: usize = 0x134;
 const PS_DB_SHADER_CONTROL: usize = 0x138;
+const PS_CB_SHADER_MASK: usize = 0x13c;
 const PS_PATCH_SIZE: usize = 0x148;
 const PS_PATCHES: usize = 0x14c;
 const PATCH_SLOT_DWORDS: usize = 10;
@@ -162,10 +164,6 @@ pub struct NativeProgram {
     pub io: StageIo,
     /// GFX10 machine code, as stored.
     pub code: Vec<u8>,
-    /// Words of ours written over the code after the rules by hash (byte offset, word): the
-    /// PostFX effects the `LARP_NO_*` picture switches leave out (`emit::postfx`), found in
-    /// the code as stored. Empty with them off.
-    pub postfx: Vec<(usize, u32)>,
 }
 
 impl NativeProgram {
@@ -177,9 +175,6 @@ impl NativeProgram {
     pub fn patched_code(&self) -> Vec<u8> {
         let mut code = self.code.clone();
         crate::emit::by_hash::replace_code(&mut code);
-        for &(at, word) in &self.postfx {
-            code[at..at + 4].copy_from_slice(&word.to_le_bytes());
-        }
         if let StageIo::Ps { patches, .. } = &self.io {
             for p in patches {
                 let at = p.offset as usize * 4;
@@ -274,6 +269,8 @@ pub enum StageIo {
         input_addr: u32,
         /// `DB_SHADER_CONTROL`: depth export, kill.
         db_shader_control: u32,
+        /// `CB_SHADER_MASK`: channels exported to each logical color target.
+        cb_shader_mask: u32,
         patches: Vec<ExportPatch>,
     },
     Cs(ComputeIo),
@@ -608,7 +605,6 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
             used,
             io,
             code: code.to_vec(),
-            postfx: Vec::new(),
         });
     }
     Ok(out)
@@ -668,6 +664,7 @@ fn ps_io(data: &[u8], code_len: usize) -> Result<StageIo, ShaderError> {
         inputs,
         input_addr: u32_at(data, PS_INPUT_ADDR)?,
         db_shader_control: u32_at(data, PS_DB_SHADER_CONTROL)?,
+        cb_shader_mask: u32_at(data, PS_CB_SHADER_MASK)?,
         patches,
     })
 }

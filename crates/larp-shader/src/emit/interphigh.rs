@@ -9,30 +9,21 @@
 //! switch the lowering wrote the low half whatever op_sel said, and ignored
 //! the instruction's clamp and output modifier.
 //!
-//! Modes (unset, `0`, `off`: today's translation byte for byte):
+//! Modes (unset, `1`, `on`: live by default; `0`, `off`: legacy behavior):
 //! - `report`: translation unchanged; each program translated this run is
 //!   scanned once and its `v_interp_p2_f16` counted (with op_sel[3], with
 //!   clamp, with an output modifier, reading the attribute's high half),
-//!   by stage, with the programs that have any high-half write ([`summary`],
-//!   printed by `larp-gpu`'s shader cache every 20 s while it changes and
-//!   at exit). A program served from the shader cache is not translated
-//!   and not counted; the switch is part of the cache's key, so the first
-//!   run with it set translates everything it loads.
-//! - `1`: the same count, and the f16 interpolation is lowered as the
-//!   instruction says: the output modifier, then clamp, then one rounding
-//!   to 16 bits, written into the op_sel[3] half with the other kept
-//!   (this covers Darner's fix, VIctory e29391f: without the high half the
-//!   edge-fade alpha of a packed f16 interpolant was never written, and
-//!   smoke, fire and vortices drew as full-opacity rectangles).
-//!
-//! Ported from GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later).
+//!   by stage, with the programs that have any high-half write ([`summary`]).
+//! - `1` (default): the same count, and the f16 interpolation is lowered as
+//!   the instruction says: the output modifier, then clamp, then one rounding
+//!   to 16 bits, written into the op_sel[3] half with the other kept.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 
-use crate::native::HwStage;
 use crate::gfx10::Fields;
 use crate::ir::Program;
+use crate::native::HwStage;
 
 /// The mode of [`interp_high_half`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,17 +44,17 @@ impl InterpHigh {
     }
 }
 
-/// The mode of a switch value (`None`: unset); the second is the value
-/// when it is none of the known ones (then off).
+/// The mode of a switch value (`None`: unset -> ON by default); the second is
+/// the value when it is none of the known ones (then off).
 fn parse(v: Option<&str>) -> (InterpHigh, Option<String>) {
     let Some(v) = v else {
-        return (InterpHigh::Off, None);
+        return (InterpHigh::Live, None);
     };
     let v = v.trim().to_ascii_lowercase();
     match v.as_str() {
-        "" | "0" | "off" => (InterpHigh::Off, None),
+        "0" | "off" => (InterpHigh::Off, None),
         "report" => (InterpHigh::Report, None),
-        "1" | "on" => (InterpHigh::Live, None),
+        "" | "1" | "on" => (InterpHigh::Live, None),
         _ => (InterpHigh::Off, Some(v)),
     }
 }
@@ -176,9 +167,10 @@ mod tests {
     use super::{InterpHigh, parse};
 
     #[test]
-    fn the_switch_parses_or_stays_off() {
-        assert_eq!(parse(None).0, InterpHigh::Off);
+    fn the_switch_parses_with_live_default() {
+        assert_eq!(parse(None).0, InterpHigh::Live);
         assert_eq!(parse(Some("0")).0, InterpHigh::Off);
+        assert_eq!(parse(Some("off")).0, InterpHigh::Off);
         assert_eq!(parse(Some(" Report ")).0, InterpHigh::Report);
         assert_eq!(parse(Some("1")).0, InterpHigh::Live);
         let (mode, unknown) = parse(Some("yes"));

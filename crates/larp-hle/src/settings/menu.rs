@@ -5,12 +5,18 @@
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `larp_gpu::overlay`.
 
+mod fov;
+
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
-use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
+use larp_gpu::overlay::{self, Band, Row, Span, Tone};
+use larp_gpu::overlay::modern::{MenuRowView, MenuView};
 
-use super::{Pick, QUEUED, State, file, save, state};
+use crate::modules::gameinput::mnk;
+use crate::vehicle::AutoCenterMode;
+
+use super::{Pick, QUEUED, State, file, save_choice, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -22,7 +28,7 @@ pub const BACK: u32 = 0x20;
 pub const PREV_PAGE: u32 = 0x40;
 pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
-/// Not the menu's: F7 (`LARP_FIRST_PERSON_KEY`) switches the `first_person` option, menu open or not.
+/// F7 switches the `first_person` option even when the menu is closed.
 pub const FIRST_PERSON: u32 = 0x200;
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
@@ -30,76 +36,115 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
 
-const COLUMNS: u16 = 76;
+const COLUMNS: u16 = 100;
 /// Options shown at once; the list scrolls past them.
 const VISIBLE: usize = 14;
 const LABEL_AT: u16 = 2;
-const VALUE_AT: u16 = 34;
-const WHEN_AT: u16 = 60;
-/// Rows of the selected option's description.
+const VALUE_AT: u16 = 32;
+const WHEN_AT: u16 = 54;
+/// Rows of the selected option's description (used by tests).
+#[allow(dead_code)]
 const ABOUT_ROWS: usize = 2;
-/// Rows of when its change takes effect.
-const EFFECT_ROWS: usize = 2;
+
+const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
+const CONTROLS_PAGE: usize = 2;
+const PAGE_COUNT: usize = 3;
+
+const AIM_SENS_STEPS: &[f32] = &[
+    0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050,
+    0.0060,
+];
+
+const STICK_SENS_STEPS: &[f32] = &[0.045, 0.075, 0.100, 0.135, 0.175, 0.220, 0.280, 0.350];
+
+#[derive(Clone, Copy, Debug)]
+enum ControlRow {
+    AimSensitivity,
+    StickSensitivity,
+    InvertY,
+    SprintMode,
+    KeyboardDriving,
+    VehicleAutoCenter,
+    NativeActions,
+    WheelWeaponSwitch,
+    PromptStyle,
+    Bind(usize),
+    ResetDefaults,
+}
+
+fn control_rows() -> Vec<ControlRow> {
+    let mut rows = vec![
+        ControlRow::AimSensitivity,
+        ControlRow::StickSensitivity,
+        ControlRow::InvertY,
+        ControlRow::SprintMode,
+        ControlRow::KeyboardDriving,
+        ControlRow::VehicleAutoCenter,
+        ControlRow::NativeActions,
+        ControlRow::WheelWeaponSwitch,
+        ControlRow::PromptStyle,
+    ];
+    for i in 0..mnk::CONTROLS.len() {
+        rows.push(ControlRow::Bind(i));
+    }
+    rows.push(ControlRow::ResetDefaults);
+    rows
+}
+
+fn nearest_idx(steps: &[f32], cur: f32) -> usize {
+    steps
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - cur).abs().total_cmp(&(*b - cur).abs()))
+        .map_or(0, |(i, _)| i)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Rebind {
+    control_idx: usize,
+    /// Wait for the Enter/A press that started rebinding to be released first.
+    wait_release: bool,
+}
 
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; 2],
-    top: [usize; 2],
+    cursor: [usize; PAGE_COUNT],
+    top: [usize; PAGE_COUNT],
     /// While a value is being chosen: its index in the option's picks
-    /// (0 the default).
+    /// (0 the default on settings pages).
     edit: Option<usize>,
-    /// Confirmation state for action rows (Restart / Exit): true while waiting for second A/Enter.
-    confirm_action: bool,
+    /// Present only while the FOV row is visible in the Picture panel.
+    slider: Option<fov::Slider>,
+    /// While listening for a key or Mouse1..Mouse5 click to rebind.
+    rebind: Option<Rebind>,
+    /// Swallow keys until all keys are released after a rebind finishes.
+    rebind_swallow: bool,
+    /// Left-button held state for F10 header-bar button click edge detection.
+    header_lmb_held: bool,
+    /// Tracks whether F5 / F6 were held on the previous poll inside F10.
+    header_f5_held: bool,
+    header_f6_held: bool,
     /// What was held at the last poll.
     held: u32,
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
     /// Closed, and the title gets nothing until all is let go.
     swallow: bool,
-    /// A line for the next panel (a refused change).
+    /// A line for the next panel (status / feedback note).
     note: Option<String>,
 }
 
-const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Item {
-    Opt(usize),
-    Restart,
-    Exit,
+/// The options of settings page `page`, by index into the state's: not one given
+/// at the launch alone.
+fn on_page(s: &State, page: usize) -> Vec<usize> {
+    (0..s.opts.len())
+        .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch() && !s.opts[i].def.ini_only())
+        .collect()
 }
 
-/// Items of page `page`: on Picture, inserts Restart game and Exit game
-/// right at slots 13-14 (visible immediately on F10 without scrolling).
-fn on_page(s: &State, page: usize) -> Vec<Item> {
-    let mut items: Vec<Item> = (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch())
-        .map(Item::Opt)
-        .collect();
-    if PAGES[page] == Page::Picture {
-        let insert_at = items.len().min(VISIBLE.saturating_sub(2));
-        items.insert(insert_at, Item::Restart);
-        items.insert(insert_at + 1, Item::Exit);
-    }
-    items
-}
-
-/// Cleanly closes and relaunches the engine via `lifecycle::restart_now`
-/// (waits on inherited process handle after clean suspend & pipeline cache flush).
-fn trigger_restart() {
-    println!("settings       menu: Restart game requested");
-    crate::modules::lifecycle::restart_now();
-}
-
-fn trigger_exit() {
-    println!("settings       menu: Exit game requested");
-    crate::modules::lifecycle::close_now("F10 menu exit");
-}
-
-/// Where `pick` stands in an option's picks: the default first.
 fn index(pick: Pick) -> usize {
     pick.map_or(0, |i| i + 1)
 }
@@ -108,20 +153,112 @@ fn pick(index: usize) -> Pick {
     index.checked_sub(1)
 }
 
-/// The menu's share of a poll of the input: `held`, the actions held now,
-/// and whether anything at all is pressed. True if the title is to get no
-/// input from this poll.
+/// Hide Native when the active profile, output or backend cannot use it.
+/// Recheck on confirmation too, in case the backend changed while editing.
+fn hidden(def: &larp_game::settings::Setting, index: usize) -> bool {
+    matches!(def.target, Target::UpscalerScale)
+        && pick(index).is_some_and(|i| def.choices[i].value == 1.0)
+        && !larp_gpu::dlss::native_available()
+}
+
+/// The next choice from `from` by `step` (1 or `n - 1`) of `n`, past those
+/// the menu leaves out.
+fn step_choice(def: &larp_game::settings::Setting, from: usize, step: usize, n: usize) -> usize {
+    let mut at = from;
+    for _ in 0..n {
+        at = (at + step) % n;
+        if !hidden(def, at) {
+            break;
+        }
+    }
+    at
+}
+
+/// The menu's share of a poll of the input (without raw keyboard keys).
 pub fn input(held: u32, anything: bool) -> bool {
+    input_with_keys(held, anything, &[])
+}
+
+/// The menu's share of a poll of the input: `held` actions, `anything` pressed,
+/// and `raw_vks` (currently held keyboard virtual keys for live key rebinding).
+/// Returns true if the title is to get no input from this poll.
+pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
     };
+
+    // While listening for a rebind, capture the next keyboard key or Mouse1..Mouse5 click.
+    if s.menu.open
+        && let Some(mut rb) = s.menu.rebind
+    {
+        if rb.wait_release {
+            mnk::set_capturing_rebind(false);
+            let _ = mnk::take_rebind_mouse_vk();
+            if (held & CONFIRM) == 0 && raw_vks.is_empty() {
+                rb.wait_release = false;
+                s.menu.rebind = Some(rb);
+                mnk::set_capturing_rebind(true);
+            }
+            s.menu.held = held;
+            return true;
+        }
+        let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
+        let key_vk = mnk::take_rebind_mouse_vk()
+            .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0 && !is_modifier(vk)))
+            .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0));
+        if let Some(vk) = key_vk {
+            mnk::set_capturing_rebind(false);
+            if vk == 0x79 /* VK_F10 */ {
+                close(s);
+                s.menu.held = held;
+                return true;
+            }
+            s.menu.rebind = None;
+            s.menu.rebind_swallow = true;
+            let meta = mnk::CONTROLS[rb.control_idx];
+            if vk == 0x1B /* Esc */ {
+                s.menu.note = Some("Rebind cancelled.".to_owned());
+            } else if vk == 0x2E /* Delete */ {
+                s.menu.note = Some(match mnk::set_binding(meta.key, None) {
+                    Ok(path) => format!(
+                        "Cleared {} (saved {}).",
+                        meta.label,
+                        path.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini")
+                    ),
+                    Err(e) => format!("Cleared {}, could not save ({e}).", meta.label),
+                });
+            } else {
+                let name = mnk::vk_name(vk);
+                s.menu.note = Some(match mnk::set_binding(meta.key, Some(vk)) {
+                    Ok(path) => format!(
+                        "Bound {} -> {name} ({}).",
+                        meta.label,
+                        path.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini")
+                    ),
+                    Err(e) => format!("Could not bind {} -> {name} ({e}).", meta.label),
+                });
+            }
+            show(s);
+        }
+        s.menu.held = held;
+        return true;
+    }
+
+    if s.menu.open && s.menu.rebind_swallow {
+        let _ = mnk::take_rebind_mouse_vk();
+        if raw_vks.is_empty() && held == 0 {
+            s.menu.rebind_swallow = false;
+        }
+        s.menu.held = held;
+        return true;
+    }
+
     let pressed = held & !s.menu.held;
     s.menu.held = held;
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
-        // Its choices are off, on.
         change(s, o, Some(usize::from(!crate::firstperson::on())));
         if s.menu.open {
             show(s);
@@ -138,11 +275,37 @@ pub fn input(held: u32, anything: bool) -> bool {
         return true;
     }
     if !s.menu.open {
+        s.menu.header_lmb_held = false;
+        s.menu.header_f5_held = false;
+        s.menu.header_f6_held = false;
         if s.menu.swallow && anything {
             return true;
         }
         s.menu.swallow = false;
         return false;
+    }
+    // Header-bar quick actions (always visible in F10 across all tabs):
+    // F5 or click [F5 Restart] -> clean restart; F6 or click [F6 Exit] -> clean exit.
+    let f5_down = raw_vks.contains(&0x74);
+    let f6_down = raw_vks.contains(&0x75);
+    let f5_pressed = f5_down && !s.menu.header_f5_held;
+    let f6_pressed = f6_down && !s.menu.header_f6_held;
+    s.menu.header_f5_held = f5_down;
+    s.menu.header_f6_held = f6_down;
+    if f5_pressed {
+        perform_restart();
+        return true;
+    }
+    if f6_pressed {
+        perform_exit();
+        return true;
+    }
+    if let Some(action) = fov::check_header_click(&mut s.menu.header_lmb_held) {
+        match action {
+            overlay::HeaderAction::Restart => perform_restart(),
+            overlay::HeaderAction::Exit => perform_exit(),
+        }
+        return true;
     }
     let now = Instant::now();
     let mut act = pressed;
@@ -163,51 +326,305 @@ pub fn input(held: u32, anything: bool) -> bool {
         if s.menu.open {
             show(s);
         }
+    } else if fov::mouse(s) {
+        show(s);
     }
     true
 }
 
 fn close(s: &mut State) {
+    fov::cancel(s);
+    s.menu.slider = None;
+    mnk::set_capturing_rebind(false);
     s.menu.open = false;
     s.menu.edit = None;
-    s.menu.confirm_action = false;
+    s.menu.rebind = None;
+    s.menu.rebind_swallow = false;
     s.menu.repeat = None;
     s.menu.note = None;
     s.menu.swallow = true;
     overlay::hide();
 }
 
-fn act_on(s: &mut State, act: u32) {
-    let page = s.menu.page;
-    let list = on_page(s, page);
-    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let Some(&item) = list.get(at) else { return };
-    s.menu.note = None;
-    if s.menu.confirm_action {
-        if act & CONFIRM != 0 {
-            s.menu.confirm_action = false;
-            close(s);
-            match item {
-                Item::Restart => trigger_restart(),
-                Item::Exit => trigger_exit(),
-                Item::Opt(_) => {}
-            }
-            return;
-        }
-        if act & (BACK | UP | DOWN | LEFT | RIGHT | PREV_PAGE | NEXT_PAGE) != 0 {
-            s.menu.confirm_action = false;
-        }
-        return;
+fn control_choice_count(row: ControlRow) -> usize {
+    match row {
+        ControlRow::AimSensitivity => AIM_SENS_STEPS.len(),
+        ControlRow::StickSensitivity => STICK_SENS_STEPS.len(),
+        ControlRow::InvertY
+        | ControlRow::KeyboardDriving
+        | ControlRow::NativeActions
+        | ControlRow::WheelWeaponSwitch => 2,
+        ControlRow::SprintMode => mnk::SprintMode::ALL.len(),
+        ControlRow::VehicleAutoCenter => 3,
+        ControlRow::PromptStyle => mnk::PromptMode::ALL.len(),
+        ControlRow::Bind(_) | ControlRow::ResetDefaults => 0,
     }
-    if let (Some(e), Item::Opt(o)) = (s.menu.edit, item) {
-        let n = s.opts[o].def.choices.len() + 1;
+}
+
+fn control_current_idx(row: ControlRow) -> usize {
+    match row {
+        ControlRow::AimSensitivity => nearest_idx(AIM_SENS_STEPS, mnk::aim_sensitivity()),
+        ControlRow::StickSensitivity => nearest_idx(STICK_SENS_STEPS, mnk::stick_sensitivity()),
+        ControlRow::InvertY => usize::from(mnk::invert_y()),
+        ControlRow::SprintMode => mnk::SprintMode::ALL
+            .iter()
+            .position(|&m| m == mnk::sprint_mode())
+            .unwrap_or(0),
+        ControlRow::KeyboardDriving => usize::from(mnk::keyboard_driving_setting()),
+        ControlRow::VehicleAutoCenter => match mnk::vehicle_auto_center_mode() {
+            AutoCenterMode::Off => 0,
+            AutoCenterMode::Auto => 1,
+            AutoCenterMode::On => 2,
+        },
+        ControlRow::NativeActions => usize::from(mnk::native_actions_enabled()),
+        ControlRow::WheelWeaponSwitch => usize::from(mnk::wheel_weapon_switch_enabled()),
+        ControlRow::PromptStyle => mnk::PromptMode::ALL
+            .iter()
+            .position(|&m| m == mnk::prompt_mode())
+            .unwrap_or(0),
+        ControlRow::Bind(_) | ControlRow::ResetDefaults => 0,
+    }
+}
+
+fn control_choice_text(row: ControlRow, idx: usize) -> String {
+    match row {
+        ControlRow::AimSensitivity => {
+            format!("{:.4}", AIM_SENS_STEPS[idx.min(AIM_SENS_STEPS.len() - 1)])
+        }
+        ControlRow::StickSensitivity => {
+            format!("{:.3}", STICK_SENS_STEPS[idx.min(STICK_SENS_STEPS.len() - 1)])
+        }
+        ControlRow::InvertY
+        | ControlRow::KeyboardDriving
+        | ControlRow::NativeActions
+        | ControlRow::WheelWeaponSwitch => {
+            if idx != 0 { "on" } else { "off" }.to_owned()
+        }
+        ControlRow::SprintMode => mnk::SprintMode::ALL
+            .get(idx)
+            .copied()
+            .unwrap_or_default()
+            .as_str()
+            .to_owned(),
+        ControlRow::VehicleAutoCenter => match idx {
+            0 => "off",
+            1 => "auto (1.5s)",
+            _ => "on",
+        }
+        .to_owned(),
+        ControlRow::PromptStyle => mnk::PromptMode::ALL
+            .get(idx)
+            .copied()
+            .unwrap_or_default()
+            .as_str()
+            .to_owned(),
+        ControlRow::Bind(_) | ControlRow::ResetDefaults => String::new(),
+    }
+}
+
+fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
+    let file_label = |p: &std::path::Path| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("bindings.ini")
+            .to_owned()
+    };
+    let res = match row {
+        ControlRow::AimSensitivity => {
+            let v = AIM_SENS_STEPS[idx.min(AIM_SENS_STEPS.len() - 1)];
+            mnk::set_aim_sensitivity(v).map(|p| format!("AimSensitivity -> {v:.4} ({})", file_label(&p)))
+        }
+        ControlRow::StickSensitivity => {
+            let v = STICK_SENS_STEPS[idx.min(STICK_SENS_STEPS.len() - 1)];
+            mnk::set_stick_sensitivity(v).map(|p| format!("Sensitivity -> {v:.3} ({})", file_label(&p)))
+        }
+        ControlRow::InvertY => {
+            let on = idx != 0;
+            mnk::set_invert_y(on).map(|p| {
+                format!("InvertY -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
+            })
+        }
+        ControlRow::SprintMode => {
+            let mode = mnk::SprintMode::ALL.get(idx).copied().unwrap_or_default();
+            mnk::set_sprint_mode(mode)
+                .map(|p| format!("SprintMode -> {} ({})", mode.as_str(), file_label(&p)))
+        }
+        ControlRow::KeyboardDriving => {
+            let on = idx != 0;
+            mnk::set_keyboard_driving(on).map(|p| {
+                format!("KeyboardDriving -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
+            })
+        }
+        ControlRow::VehicleAutoCenter => {
+            let mode = match idx {
+                0 => AutoCenterMode::Off,
+                1 => AutoCenterMode::Auto,
+                _ => AutoCenterMode::On,
+            };
+            mnk::set_vehicle_auto_center_mode(mode)
+                .map(|p| format!("VehicleAutoCenter -> {} ({})", mode.as_str(), file_label(&p)))
+        }
+        ControlRow::NativeActions => {
+            let on = idx != 0;
+            mnk::set_native_actions_enabled(on).map(|p| {
+                format!("NativeActions -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
+            })
+        }
+        ControlRow::WheelWeaponSwitch => {
+            let on = idx != 0;
+            mnk::set_wheel_weapon_switch_enabled(on).map(|p| {
+                format!(
+                    "WheelWeaponSwitch -> {} ({})",
+                    if on { "on" } else { "off" },
+                    file_label(&p)
+                )
+            })
+        }
+        ControlRow::PromptStyle => {
+            let mode = mnk::PromptMode::ALL.get(idx).copied().unwrap_or_default();
+            mnk::set_prompt_mode(mode).map(|p| {
+                format!("Prompts -> {} (next start, {})", mode.as_str(), file_label(&p))
+            })
+        }
+        ControlRow::Bind(_) | ControlRow::ResetDefaults => return,
+    };
+    s.menu.note = Some(match res {
+        Ok(msg) => msg,
+        Err(e) => format!("Could not save bindings.ini ({e})."),
+    });
+}
+
+fn act_on_controls(s: &mut State, act: u32) {
+    let list = control_rows();
+    let at = s.menu.cursor[CONTROLS_PAGE].min(list.len().saturating_sub(1));
+    let Some(&row) = list.get(at) else { return };
+    s.menu.note = None;
+
+    if let Some(e) = s.menu.edit {
+        let n = control_choice_count(row).max(1);
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
         } else if act & (DOWN | RIGHT) != 0 {
             s.menu.edit = Some((e + 1) % n);
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
-            change(s, o, pick(e));
+            apply_control_choice(s, row, e);
+        } else if act & BACK != 0 {
+            s.menu.edit = None;
+        }
+        return;
+    }
+
+    if act & UP != 0 {
+        s.menu.cursor[CONTROLS_PAGE] = (at + list.len() - 1) % list.len();
+    } else if act & DOWN != 0 {
+        s.menu.cursor[CONTROLS_PAGE] = (at + 1) % list.len();
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = (s.menu.page + PAGE_COUNT - 1) % PAGE_COUNT;
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = (s.menu.page + 1) % PAGE_COUNT;
+    } else if act & CONFIRM != 0 {
+        if !mnk::enabled() {
+            s.menu.note = Some("Mouse & Keyboard inactive (check Enabled=1 or bindings.ini syntax).".to_owned());
+            return;
+        }
+        match row {
+            ControlRow::Bind(i) => {
+                s.menu.rebind = Some(Rebind { control_idx: i, wait_release: true });
+                return;
+            }
+            ControlRow::ResetDefaults => {
+                s.menu.note = Some(match mnk::reset_defaults() {
+                    Ok(p) => format!(
+                        "Reset controls to defaults ({}).",
+                        p.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini")
+                    ),
+                    Err(e) => format!("Could not reset bindings.ini ({e})."),
+                });
+            }
+            _ => s.menu.edit = Some(control_current_idx(row)),
+        }
+    } else if act & BACK != 0 {
+        close(s);
+        return;
+    }
+
+    let page = s.menu.page;
+    let at = s.menu.cursor[page];
+    let top = &mut s.menu.top[page];
+    if at < *top {
+        *top = at;
+    } else if at >= *top + VISIBLE {
+        *top = at + 1 - VISIBLE;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PageEntry {
+    Opt(usize),
+    RestartGame,
+    ExitGame,
+}
+
+fn page_entries(s: &State, page: usize) -> Vec<PageEntry> {
+    // Restart and Exit live permanently in the F10 top Header Bar (F5 / F6 or click).
+    on_page(s, page).into_iter().map(PageEntry::Opt).collect()
+}
+
+fn perform_restart() {
+    crate::modules::lifecycle::drain_saves();
+    if let Ok(exe) = std::env::current_exe() {
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        // Clear launcher-pinned FG overrides so settings.ini (DLSS <-> XeSS FG)
+        // takes effect cleanly on restart, while keeping DLSS-INT8 FG ready for DLSS.
+        let _ = std::process::Command::new(exe)
+            .args(args)
+            .env_remove("LARP_XESS_FG")
+            .env_remove("LARP_MFG_UNLOCKER")
+            .env("LARP_DLSS_INT8_FG", "1")
+            .spawn();
+    }
+    std::process::exit(0);
+}
+
+fn perform_exit() {
+    crate::modules::lifecycle::drain_saves();
+    std::process::exit(0);
+}
+
+fn act_on(s: &mut State, act: u32) {
+    let page = s.menu.page;
+    if page == CONTROLS_PAGE {
+        act_on_controls(s, act);
+        return;
+    }
+    let list = page_entries(s, page);
+    if list.is_empty() {
+        return;
+    }
+    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
+    let item = list[at];
+    s.menu.note = None;
+    if let Some(e) = s.menu.edit {
+        let PageEntry::Opt(o) = item else {
+            s.menu.edit = None;
+            return;
+        };
+        let def = s.opts[o].def;
+        if def.target == Target::FirstPersonFov {
+            fov::adjust(s, o, e, act);
+            return;
+        }
+        let n = def.choices.len() + 1;
+        if act & (UP | LEFT) != 0 {
+            s.menu.edit = Some(step_choice(def, e, n - 1, n));
+        } else if act & (DOWN | RIGHT) != 0 {
+            s.menu.edit = Some(step_choice(def, e, 1, n));
+        } else if act & CONFIRM != 0 {
+            s.menu.edit = None;
+            if !hidden(def, e) {
+                change(s, o, pick(e));
+            }
         } else if act & BACK != 0 {
             s.menu.edit = None;
         }
@@ -218,28 +635,42 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
+        s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGES.len();
+        s.menu.page = (page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
         match item {
-            Item::Opt(o) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+            PageEntry::RestartGame => {
+                perform_restart();
+                return;
+            }
+            PageEntry::ExitGame => {
+                perform_exit();
+                return;
+            }
+            PageEntry::Opt(o) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => {
                     s.menu.note = Some(format!(
                         "Fixed by {var} in the environment: not changed here."
                     ))
                 }
-                None => s.menu.edit = Some(index(s.opts[o].wanted)),
+                None => {
+                    let opt = &s.opts[o];
+                    let current = index(opt.wanted);
+                    // A saved Native may have come from a different profile.
+                    // Open on the effective choice without overwriting the file.
+                    s.menu.edit = Some(if hidden(opt.def, current) {
+                        index(opt.def.choices.iter().position(|c| c.text == "quality"))
+                    } else {
+                        current
+                    });
+                }
             },
-            Item::Restart | Item::Exit => {
-                s.menu.confirm_action = true;
-            }
         }
     } else if act & BACK != 0 {
         close(s);
         return;
     }
-    // The cursor's row stays in view.
     let page = s.menu.page;
     let at = s.menu.cursor[page];
     let top = &mut s.menu.top[page];
@@ -258,14 +689,19 @@ fn change(s: &mut State, o: usize, to: Pick) {
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
-    opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
-    s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
-    };
-    let opt = &mut s.opts[o];
+    if let Err(e) = save_choice(&s.path, &mut s.file, def, text) {
+        // The FOV slider previews before confirmation. All other choices
+        // remain unapplied until the save succeeds, so retry stays possible.
+        if def.target == Target::FirstPersonFov {
+            super::ours(def.target, opt.written());
+        }
+        s.menu.note = Some("Could not save settings.ini. Check file access and try again.".into());
+        tracing::warn!(path = %s.path.display(), %e, "settings: menu choice not saved");
+        return;
+    }
+    opt.wanted = to;
+    let saved = format!("written to {}", s.path.display());
     let when = match opt.when(s.live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
@@ -288,7 +724,6 @@ fn change(s: &mut State, o: usize, to: Pick) {
     );
 }
 
-/// Words of `text` in lines of at most `width` characters.
 fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = vec![String::new()];
     for word in text.split_whitespace() {
@@ -305,162 +740,219 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+#[allow(dead_code)]
 fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
-    Span {
-        column,
-        text: text.into(),
-        tone,
-    }
+    Span { column, text: text.into(), tone }
 }
 
+#[allow(dead_code)]
 fn row(band: Band, spans: Vec<Span>) -> Row {
     Row { band, spans }
 }
 
+#[allow(dead_code)]
 fn rule() -> Row {
     row(Band::Rule, Vec::new())
 }
 
 fn when_text(when: When) -> (&'static str, Tone) {
     match when {
-        When::Now => ("now", Tone::Now),
-        When::Reset => ("now, resets", Tone::Now),
-        When::Start(_) => ("next start", Tone::Later),
+        When::Now => ("Now", Tone::Now),
+        When::Reset => ("Now, Resets", Tone::Now),
+        When::Start(_) => ("Next start", Tone::Later),
     }
 }
 
+fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'static str) {
+    match r {
+        ControlRow::AimSensitivity => (
+            "Aim sensitivity",
+            format!("{:.4}", mnk::aim_sensitivity()),
+            "now",
+            "1:1 native mouse sensitivity (rad/count). Hotkeys: [ / ] adjust live.",
+        ),
+        ControlRow::StickSensitivity => (
+            "Stick sensitivity",
+            format!("{:.3}", mnk::stick_sensitivity()),
+            "now",
+            "Mouse-to-right-stick speed (used on weapon wheel and Alt RightStickMouse).",
+        ),
+        ControlRow::InvertY => (
+            "Invert Y",
+            if mnk::invert_y() { "on" } else { "off" }.to_owned(),
+            "now",
+            "Invert vertical 1:1 mouse aiming.",
+        ),
+        ControlRow::SprintMode => (
+            "Sprint mode",
+            mnk::sprint_mode().as_str().to_owned(),
+            "now",
+            "Optional Auto-Sprint mode: tap (auto-tap A), holda (hold A), click/hold (LS for Standard FPS).",
+        ),
+        ControlRow::KeyboardDriving => (
+            "Keyboard driving",
+            if mnk::keyboard_driving_setting() { "on" } else { "off" }.to_owned(),
+            "now",
+            "W/S gas/brake or throttle, Shift/Ctrl lean or pitch, Space handbrake/boat jump, Q/E yaw, G gear. F5 toggles.",
+        ),
+        ControlRow::VehicleAutoCenter => (
+            "Vehicle auto-center",
+            match mnk::vehicle_auto_center_mode() {
+                AutoCenterMode::Off => "off",
+                AutoCenterMode::Auto => "auto (1.5s)",
+                AutoCenterMode::On => "on",
+            }
+            .to_owned(),
+            if crate::vehicle::auto_center_hook_active() { "now" } else { "next start" },
+            "Vehicle follow camera: auto (1.5s mouse hold), off (never), or on (stock). F8 cycles live.",
+        ),
+        ControlRow::NativeActions => (
+            "Native PC actions",
+            if mnk::native_actions_enabled() { "on" } else { "off" }.to_owned(),
+            "now",
+            "Surgical GTA VI native controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim.",
+        ),
+        ControlRow::WheelWeaponSwitch => (
+            "Wheel weapon switch",
+            if mnk::wheel_weapon_switch_enabled() { "on" } else { "off" }.to_owned(),
+            "now",
+            "Scroll wheel cycles weapons on foot and items inside Weapon Wheel (Map zoom and Menus unaffected).",
+        ),
+        ControlRow::PromptStyle => (
+            "Button prompts",
+            mnk::prompt_mode().as_str().to_owned(),
+            "next start",
+            "On-screen icon style: auto (PC key caps with bindings.ini), keys, xbox, or playstation.",
+        ),
+        ControlRow::Bind(i) => {
+            let m = mnk::CONTROLS[i];
+            (m.label, mnk::format_binding(m.key), "rebind", m.about)
+        }
+        ControlRow::ResetDefaults => (
+            "Reset controls to defaults",
+            "press Enter".to_owned(),
+            "now",
+            "Restore all default Mouse & Keyboard settings and bindings in bindings.ini.",
+        ),
+    }
+}
+
+fn show_controls(s: &State) {
+    let list = control_rows();
+    let at = s.menu.cursor[CONTROLS_PAGE].min(list.len().saturating_sub(1));
+    let top = s.menu.top[CONTROLS_PAGE];
+
+    let about_text = list.get(at).map_or("", |&item| control_row_view(item).3);
+    let detail_title = list.get(at).map_or("Controls", |&item| control_row_view(item).0);
+    let effect_text = if s.menu.rebind.is_some() {
+        "Press any keyboard key or Mouse1..Mouse5 to bind. Esc cancels; Delete clears.".to_owned()
+    } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
+        format!("Default: {}. Saves immediately to bindings.ini.", mnk::CONTROLS[i].default_text)
+    } else {
+        "Applies immediately and saves to bindings.ini.".to_owned()
+    };
+    let status = s.menu.note.clone().unwrap_or_else(|| match mnk::bindings_path() {
+        Some(p) => format!("File: {}", p.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini")),
+        None => "M&K inactive (check bindings.ini).".to_owned(),
+    });
+
+    let mut rows = Vec::with_capacity(VISIBLE);
+    for slot in 0..VISIBLE {
+        let Some(&item) = list.get(top + slot) else { break };
+        let selected = top + slot == at;
+        let (label, value, when, _) = control_row_view(item);
+        let when_tone = match when {
+            "next start" => Tone::Later,
+            "rebind" => Tone::Dim,
+            _ => Tone::Now,
+        };
+        let (val_str, badge_str, badge_t, editing) = if selected && s.menu.rebind.is_some() {
+            ("Press key...".to_owned(), "Listening".to_owned(), Tone::Later, true)
+        } else if let Some(e) = s.menu.edit.filter(|_| selected) {
+            (control_choice_text(item, e), when.to_owned(), when_tone, true)
+        } else {
+            (value, when.to_owned(), when_tone, false)
+        };
+        rows.push(MenuRowView {
+            label: label.to_owned(),
+            value: val_str,
+            badge: badge_str,
+            badge_tone: badge_t,
+            selected,
+            editing,
+            is_action: matches!(item, ControlRow::ResetDefaults),
+            is_danger: false,
+            slider: None,
+        });
+    }
+
+    overlay::show_modern_menu(MenuView {
+        page: CONTROLS_PAGE,
+        section_title: "CONTROLS & KEYBINDS".to_owned(),
+        section_subtitle: "SHADDER v10 — Live Mouse & Keyboard, Driving Auto-Center & Keybinds.".to_owned(),
+        cursor_index: at,
+        total_items: list.len(),
+        top_index: top,
+        visible_count: VISIBLE,
+        rows,
+        detail_title: detail_title.to_owned(),
+        detail_about: about_text.to_owned(),
+        detail_effect: effect_text,
+        detail_effect_tone: if s.menu.rebind.is_some() { Tone::Later } else { Tone::Now },
+        detail_status: status,
+        editing_mode: s.menu.edit.is_some(),
+        rebind_mode: s.menu.rebind.is_some(),
+        fov_edit_mode: false,
+    });
+}
+
 /// The panel for the menu as it stands, shown from the next present.
-fn show(s: &State) {
+fn show(s: &mut State) {
     let page = s.menu.page;
-    let list = on_page(s, page);
+    let mut previous = s.menu.slider.take();
+    if page == CONTROLS_PAGE {
+        show_controls(s);
+        return;
+    }
+    let list = page_entries(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
-    let mut rows = Vec::new();
-    let mut title = vec![
-        span(1, "SHADDER v9.0", Tone::Rgb([255, 46, 147])),
-        span(15, "Settings", Tone::Heading),
-    ];
-    let mut column = 46;
-    for (i, name) in ["Picture", "Untested"].iter().enumerate() {
-        let tone = if i == page { Tone::Value } else { Tone::Dim };
-        let text = if i == page {
-            format!("[{name}]")
-        } else {
-            format!(" {name} ")
-        };
-        let width = text.len() as u16 + 2;
-        title.push(span(column, text, tone));
-        column += width;
-    }
-    rows.push(row(Band::Title, title));
-    let about_page = match PAGES[page] {
-        Page::Picture => "SHADDER v9.0 - Picture settings, Restart & Exit.",
-        Page::Untested => "Read by the title; their effect on this host is not known.",
+
+    let selected_entry = list.get(at).copied();
+    let selected_opt = match selected_entry {
+        Some(PageEntry::Opt(o)) => Some(&s.opts[o]),
+        _ => None,
     };
-    rows.push(row(
-        Band::Plain,
-        vec![
-            span(1, about_page, Tone::Dim),
-            span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
-        ],
-    ));
-    rows.push(rule());
-    for slot in 0..VISIBLE {
-        let Some(&item) = list.get(top + slot) else {
-            rows.push(row(Band::Plain, Vec::new()));
-            continue;
-        };
-        let selected = top + slot == at;
-        let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let spans = match item {
-            Item::Opt(o) => {
-                let opt = &s.opts[o];
-                let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
-                match (&opt.env, s.menu.edit.filter(|_| selected)) {
-                    (Some((text, _)), _) => {
-                        spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
-                        spans.push(span(WHEN_AT, "environment", Tone::Fixed));
-                    }
-                    (None, Some(e)) => {
-                        spans.push(span(
-                            VALUE_AT,
-                            format!("< {} >", opt.text(pick(e))),
-                            Tone::Value,
-                        ));
-                        let (w, t) = when_text(opt.when(s.live));
-                        spans.push(span(WHEN_AT, w, t));
-                    }
-                    (None, None) => {
-                        spans.push(span(VALUE_AT, opt.text(opt.wanted), Tone::Value));
-                        let (w, t) = when_text(opt.when(s.live));
-                        spans.push(span(WHEN_AT, w, t));
-                    }
-                }
-                spans
-            }
-            Item::Restart => {
-                let val = if selected && s.menu.confirm_action {
-                    "< Confirm restart >"
-                } else {
-                    "relaunch now"
-                };
-                vec![
-                    span(LABEL_AT, "Restart game", if selected { Tone::Heading } else { Tone::Later }),
-                    span(VALUE_AT, val, if selected && s.menu.confirm_action { Tone::Fixed } else { Tone::Later }),
-                    span(WHEN_AT, "action", Tone::Later),
-                ]
-            }
-            Item::Exit => {
-                let val = if selected && s.menu.confirm_action {
-                    "< Confirm exit >"
-                } else {
-                    "close to desktop"
-                };
-                vec![
-                    span(LABEL_AT, "Exit game", if selected { Tone::Heading } else { Tone::Rgb([255, 110, 140]) }),
-                    span(VALUE_AT, val, if selected && s.menu.confirm_action { Tone::Fixed } else { Tone::Rgb([255, 110, 140]) }),
-                    span(WHEN_AT, "action", Tone::Rgb([255, 110, 140])),
-                ]
-            }
-        };
-        rows.push(row(
-            if selected {
-                Band::Selected
-            } else {
-                Band::Plain
-            },
-            spans,
-        ));
-    }
-    rows.push(rule());
-    let selected_item = list.get(at).copied();
-    let about_text = match selected_item {
-        Some(Item::Opt(o)) => s.opts[o].def.about,
-        Some(Item::Restart) => "Saves settings, cleanly closes the game (flushing pipeline cache), and relaunches SHADDER v9.0 with your new settings (such as Resolution).",
-        Some(Item::Exit) => "Cleanly suspends and closes GTA VI to the desktop, saving your pipeline cache and settings.",
-        None => "",
+    let (detail_title, about_text) = match selected_entry {
+        Some(PageEntry::RestartGame) => (
+            "Restart game",
+            "Flushes pending saves cleanly and relaunches SHADDER v10 immediately with your updated settings (including DLSS / XeSS FG switches).",
+        ),
+        Some(PageEntry::ExitGame) => (
+            "Exit game",
+            "Flushes pending saves cleanly and exits SHADDER v10 back to your desktop.",
+        ),
+        Some(PageEntry::Opt(o)) => (s.opts[o].def.label, s.opts[o].def.about),
+        None => ("Settings", ""),
     };
-    let mut about = wrap(about_text, (COLUMNS - 2) as usize);
-    about.resize(ABOUT_ROWS, String::new());
-    for line in about.into_iter().take(ABOUT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
-    }
-    let (effect, effect_tone, state_line) = match selected_item {
-        Some(Item::Opt(o)) => {
+    let (effect, effect_tone, state_line) = match selected_entry {
+        Some(PageEntry::RestartGame) => ("Press Enter to relaunch now.".to_owned(), Tone::Later, String::new()),
+        Some(PageEntry::ExitGame) => ("Press Enter to close cleanly.".to_owned(), Tone::Rgb([0xF8, 0x71, 0x71]), String::new()),
+        Some(PageEntry::Opt(o)) => {
             let o = &s.opts[o];
             match (&o.env, o.def.env) {
                 (Some((text, _)), Some(var)) => (
-                    format!("Fixed by {var}={text} in the environment; the file's value is not used."),
+                    format!("Fixed by {var}={text} in the environment."),
                     Tone::Fixed,
-                    String::new(),
+                    if o.def.target == Target::UpscalerScale {
+                        super::ours_status(o.def.target)
+                    } else {
+                        String::new()
+                    },
                 ),
                 _ => {
                     let when = o.when(s.live);
-                    let tone = if matches!(when, When::Now | When::Reset) {
-                        Tone::Now
-                    } else {
-                        Tone::Later
-                    };
+                    let tone = if matches!(when, When::Now | When::Reset) { Tone::Now } else { Tone::Later };
                     let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
                         format!("This run: {}.", o.text(o.running))
                     } else {
@@ -470,55 +962,214 @@ fn show(s: &State) {
                 }
             }
         }
-        Some(Item::Restart) => (
-            if s.menu.confirm_action {
-                "Press A/Enter again to restart now, or B/Esc to cancel.".to_owned()
-            } else {
-                "Press A/Enter to restart the game cleanly.".to_owned()
-            },
-            Tone::Later,
-            String::new(),
-        ),
-        Some(Item::Exit) => (
-            if s.menu.confirm_action {
-                "Press A/Enter again to exit to desktop, or B/Esc to cancel.".to_owned()
-            } else {
-                "Press A/Enter to exit the game cleanly.".to_owned()
-            },
-            Tone::Later,
-            String::new(),
-        ),
         None => (String::new(), Tone::Dim, String::new()),
     };
-    let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
-    effect.resize(EFFECT_ROWS, String::new());
-    for line in effect.into_iter().take(EFFECT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
+    let mut status_line = s.menu.note.clone().unwrap_or(state_line);
+    if s.menu.note.is_none() && s.manager.is_none() && selected_opt.is_some_and(|o| o.def.target.in_block()) {
+        status_line = "No hooks for this build: title fields unchanged.".to_owned();
     }
-    let line = s.menu.note.clone().unwrap_or(state_line);
-    rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
-    if s.manager.is_none() && matches!(selected_item, Some(Item::Opt(o)) if s.opts[o].def.target.in_block()) {
-        let last = rows.len() - 1;
-        rows[last] = row(
-            Band::Plain,
-            vec![span(
-                1,
-                "No hooks for this build: the title's settings are not changed.",
-                Tone::Fixed,
-            )],
-        );
+
+    let mut rows = Vec::with_capacity(VISIBLE);
+    for slot in 0..VISIBLE {
+        let Some(&entry) = list.get(top + slot) else { break };
+        let selected = top + slot == at;
+        match entry {
+            PageEntry::RestartGame => {
+                rows.push(MenuRowView {
+                    label: "Restart game".to_owned(),
+                    value: "Relaunch now".to_owned(),
+                    badge: "Action".to_owned(),
+                    badge_tone: Tone::Later,
+                    selected,
+                    editing: false,
+                    is_action: true,
+                    is_danger: false,
+                    slider: None,
+                });
+            }
+            PageEntry::ExitGame => {
+                rows.push(MenuRowView {
+                    label: "Exit game".to_owned(),
+                    value: "Close to desktop".to_owned(),
+                    badge: "Action".to_owned(),
+                    badge_tone: Tone::Later,
+                    selected,
+                    editing: false,
+                    is_action: true,
+                    is_danger: true,
+                    slider: None,
+                });
+            }
+            PageEntry::Opt(o) => {
+                let opt = &s.opts[o];
+                if opt.def.target == Target::FirstPersonFov {
+                    let edit = s.menu.edit.filter(|_| selected);
+                    let value = edit.map_or(opt.wanted, pick);
+                    let norm = (index(value) as f32) / (opt.def.choices.len().max(1) as f32);
+                    rows.push(MenuRowView {
+                        label: opt.def.label.to_owned(),
+                        value: opt.text(value),
+                        badge: "Now".to_owned(),
+                        badge_tone: Tone::Now,
+                        selected,
+                        editing: edit.is_some(),
+                        is_action: false,
+                        is_danger: false,
+                        slider: Some((norm, value.is_some())),
+                    });
+                    if selected || s.menu.edit.is_none() {
+                        s.menu.slider = Some(previous.take().unwrap_or_else(|| fov::Slider::new(top + slot, o)));
+                    }
+                    continue;
+                }
+                let (val_str, badge_str, badge_t, editing) = match (&opt.env, s.menu.edit.filter(|_| selected)) {
+                    (Some((text, _)), _) => (text.clone(), "Env".to_owned(), Tone::Fixed, false),
+                    (None, Some(e)) => {
+                        let (w, t) = when_text(opt.when(s.live));
+                        (opt.text(pick(e)), w.to_owned(), t, true)
+                    }
+                    (None, None) => {
+                        let (w, t) = when_text(opt.when(s.live));
+                        (opt.text(opt.wanted), w.to_owned(), t, false)
+                    }
+                };
+                rows.push(MenuRowView {
+                    label: opt.def.label.to_owned(),
+                    value: val_str,
+                    badge: badge_str,
+                    badge_tone: badge_t,
+                    selected,
+                    editing,
+                    is_action: false,
+                    is_danger: false,
+                    slider: None,
+                });
+            }
+        }
     }
-    rows.push(rule());
-    let hints = if s.menu.confirm_action {
-        "A/Enter confirm action   B/Esc cancel"
-    } else if s.menu.edit.is_some() {
-        "Left/Right choose   A/Enter set   B/Esc cancel"
-    } else {
-        "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide"
+
+    let (section_title, section_subtitle) = match PAGES[page] {
+        Page::Picture => ("PICTURE SETTINGS", "SHADDER v10 — Picture, Upscaling, Frame Gen & First-Person (F7)."),
+        Page::Untested => ("EXTENDED SETTINGS", "SHADDER v10 — Extended engine, shadows & world quality controls."),
     };
-    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel {
-        columns: COLUMNS,
+    overlay::show_modern_menu(MenuView {
+        page,
+        section_title: section_title.to_owned(),
+        section_subtitle: section_subtitle.to_owned(),
+        cursor_index: at,
+        total_items: list.len(),
+        top_index: top,
+        visible_count: VISIBLE,
         rows,
+        detail_title: detail_title.to_owned(),
+        detail_about: about_text.to_owned(),
+        detail_effect: effect,
+        detail_effect_tone: effect_tone,
+        detail_status: status_line,
+        editing_mode: s.menu.edit.is_some(),
+        rebind_mode: false,
+        fov_edit_mode: s.menu.edit.is_some() && selected_opt.is_some_and(|o| o.def.target == Target::FirstPersonFov),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reflection_quality_waits_for_restart_in_both_directions() {
+        use crate::settings::{BLOCK_SIZE, applying, load};
+        use std::sync::atomic::Ordering;
+
+        // load and applying touch process-wide settings shared with other tests.
+        const CHILD: &str = "LARP_TEST_REFLECTION_RESTART";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!("larp-reflections-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("settings.ini");
+        std::fs::write(&path, "[untested]\nreflection_quality = default\n").unwrap();
+        let apply = |title: i32| {
+            let mut block = [0u8; BLOCK_SIZE];
+            block[0x4c4..0x4c8].copy_from_slice(&title.to_le_bytes());
+            // SAFETY: this test owns a complete, writable settings block.
+            unsafe { applying(block.as_mut_ptr()) };
+            i32::from_le_bytes(block[0x4c4..0x4c8].try_into().unwrap())
+        };
+        load(path.clone());
+        assert_eq!(apply(0), 0);
+        for (actions, saved, title, current, next) in [
+            (&[LEFT][..], "ultra", 0, 0, 3),
+            (&[RIGHT, RIGHT][..], "low", 1, 3, 0),
+            (&[LEFT][..], "default", 1, 0, 1),
+        ] {
+            {
+                let mut guard = state();
+                let s = guard.as_mut().unwrap();
+                s.live = true;
+                s.menu.page = 1;
+                let rows = on_page(s, 1);
+                let row = rows.iter()
+                    .position(|&i| s.opts[i].def.key == "reflection_quality")
+                    .unwrap();
+                s.menu.cursor[1] = row;
+                act_on(s, CONFIRM);
+                for &action in actions {
+                    act_on(s, action);
+                }
+                act_on(s, CONFIRM);
+                let opt = &s.opts[rows[row]];
+                assert_eq!(when_text(opt.when(s.live)).0, "Next start");
+                assert_ne!(opt.wanted, opt.running);
+                assert_eq!(opt.queued, None);
+                assert!(!QUEUED.load(Ordering::Acquire));
+            }
+            assert_eq!(apply(title), current);
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                format!("[untested]\nreflection_quality = {saved}\n")
+            );
+            load(path.clone());
+            assert_eq!(apply(1), next);
+        }
+
+        let mut guard = state();
+        let s = guard.as_mut().unwrap();
+        s.live = true;
+        for (key, when) in [("mirror_quality", When::Reset), ("particle_quality", When::Now)] {
+            let i = s.opts.iter().position(|o| o.def.key == key).unwrap();
+            assert_eq!(s.opts[i].when(s.live), when);
+            change(s, i, Some(1));
+            assert_eq!(s.opts[i].queued, Some(Some(1)));
+            assert!(QUEUED.swap(false, Ordering::AcqRel));
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    /// The screen effects' help texts carry their warnings: each is shown whole in the
+    /// panel's rows for it, and each label fits before the value's column.
+    #[test]
+    fn the_screen_effects_help_fits_the_panel() {
+        for key in ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze"] {
+            let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == key).expect(key);
+            let about = wrap(def.about, (COLUMNS - 2) as usize);
+            assert!(about.len() <= ABOUT_ROWS, "{key}: {about:?}");
+            assert!(def.about.starts_with("Experimental"), "{key}");
+            assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
+        }
+    }
 }

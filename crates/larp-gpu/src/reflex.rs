@@ -138,7 +138,7 @@ pub enum Mode {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// The mode asked for, the one last given to the driver (`NONE` before the
 /// first), and whether the driver has the mode on.
-static WANTED: AtomicU8 = AtomicU8::new(Mode::Off as u8);
+static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
@@ -151,6 +151,13 @@ pub fn set(mode: Mode) {
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
     let wanted = WANTED.load(Relaxed);
+    if crate::xefg::on() && !reflex_with_xefg() {
+        return if wanted != Mode::Off as u8 {
+            "Paused while XeSS frame generation uses Intel XeLL.".to_owned()
+        } else {
+            String::new()
+        };
+    }
     if GIVEN.load(Relaxed) != wanted {
         return "Given to the driver at the title's next frame.".to_owned();
     }
@@ -161,6 +168,14 @@ pub fn status() -> String {
     }
 }
 
+/// `LARP_REFLEX_WITH_XEFG=1` overrides the automatic pause of NVAPI Reflex while
+/// Intel XeSS Frame Generation (which runs its own XeLL pacer and doubles DXGI
+/// presents) is active.
+fn reflex_with_xefg() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_REFLEX_WITH_XEFG").is_some_and(|v| v == "1"))
+}
+
 /// Where the calls go: Streamline's where it is set up
 /// (`crate::streamline`: DLSS frame generation needs Reflex to go through
 /// it), else NVAPI's.
@@ -168,14 +183,38 @@ pub fn status() -> String {
 enum Backend {
     Nvapi(&'static Api),
     Streamline,
-    /// Streamline's Reflex and PCL as Skodar loaded them (`crate::skodar`).
-    Skodar,
+}
+
+/// Effective Reflex mode:
+/// - While Intel XeSS FG is active (running its own XeLL pacer on a proxy swap
+///   chain), pause raw NVAPI Reflex so the two sleepers do not fight over
+///   mismatched DXGI present counts (#224).
+/// - While NVIDIA DLSS Frame Generation through Streamline is enabled, promote
+///   `Off` to `On` because DLSS-G requires Reflex.
+fn wanted_now() -> u8 {
+    let wanted = WANTED.load(Relaxed);
+    if crate::xefg::on() && !reflex_with_xefg() {
+        if wanted != Mode::Off as u8 {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::info!(
+                    "Reflex: paused while XeSS frame generation uses Intel XeLL (set LARP_REFLEX_WITH_XEFG=1 to force both)"
+                );
+            }
+        }
+        return Mode::Off as u8;
+    }
+    if wanted == Mode::Off as u8 && crate::streamline::active() && crate::dlssfg::dlss_wanted() {
+        Mode::On as u8
+    } else {
+        wanted
+    }
 }
 
 /// The calls while the mode is on. A change of what is asked for is given
 /// to the driver first.
 fn api() -> Option<Backend> {
-    let wanted = WANTED.load(Relaxed);
+    let wanted = wanted_now();
     if GIVEN.load(Relaxed) != wanted {
         give(wanted);
     }
@@ -184,9 +223,6 @@ fn api() -> Option<Backend> {
     }
     if crate::streamline::active() {
         return Some(Backend::Streamline);
-    }
-    if crate::skodar::reflex_ready() {
-        return Some(Backend::Skodar);
     }
     API.get()?.as_ref().ok().map(Backend::Nvapi)
 }
@@ -219,23 +255,6 @@ fn give(wanted: u8) {
             );
         } else {
             tracing::warn!("Reflex: Streamline refused the mode; no sleep and no markers");
-        }
-        ACTIVE.store(given, Relaxed);
-        GIVEN.store(wanted, Relaxed);
-        return;
-    }
-    if crate::skodar::reflex_ready() {
-        // Through Skodar's Streamline, whose frame generation sees only its
-        // own sleep and markers: given with the mode off too.
-        let status = crate::skodar::reflex_mode(u32::from(wanted));
-        let given = status == 0;
-        if given {
-            tracing::info!(
-                mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
-                "Reflex: through Skodar's Streamline; the update thread sleeps before each game tick as it says"
-            );
-        } else {
-            tracing::warn!(status, "Reflex: Skodar's Streamline refused the mode (slReflexSetOptions); no sleep and no markers");
         }
         ACTIVE.store(given, Relaxed);
         GIVEN.store(wanted, Relaxed);
@@ -325,7 +344,9 @@ pub(crate) fn interface() -> Result<Query, String> {
 
 fn load() -> Result<Api, String> {
     let host = crate::host::host().ok_or("no host device")?;
-    crate::vendor::nvidia_only()?;
+    if !larp_shader::emit::host_nvidia() {
+        return Err("Reflex requires an NVIDIA adapter".to_owned());
+    }
     let query = interface()?;
     let find = |id: u32, name: &str| {
         // SAFETY: NVAPI's export ([`Query`]).
@@ -403,7 +424,6 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 fn mark(api: Backend, frame: u64, kind: Kind) {
     let given = match api {
         Backend::Streamline => crate::streamline::marker(kind as u32, frame),
-        Backend::Skodar => crate::skodar::reflex_marker(kind as u32, frame) == 0,
         Backend::Nvapi(api) => {
             let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
             // SAFETY: the host device and a structure of the version it names.
@@ -415,34 +435,17 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
     }
 }
 
-/// `LARP_REFLEX_SLEEP=skip` (opt-in smoothness switch): keeps Reflex mode and
-/// all latency markers active (so DLSS-G / Streamline still gets every frame
-/// marker) while skipping the blocking pre-tick `Sleep` call that can add
-/// irregular pacing spikes on GPU-bound systems.
-fn skip_sleep() -> bool {
-    static SKIP: OnceLock<bool> = OnceLock::new();
-    *SKIP.get_or_init(|| {
-        let on = std::env::var("LARP_REFLEX_SLEEP")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "skip" | "0" | "off"));
-        if on {
-            tracing::info!("LARP_REFLEX_SLEEP=skip: Reflex mode and markers stay active while pre-tick Sleep is skipped");
-        }
-        on
-    })
-}
-
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
-    if !skip_sleep() {
+    {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let slept_ok = match api {
             Backend::Streamline => crate::streamline::reflex_sleep(frame),
-            Backend::Skodar => crate::skodar::reflex_sleep(frame) == 0,
             // SAFETY: the host device.
             Backend::Nvapi(api) => unsafe { (api.sleep)(api.device as *mut c_void) == 0 },
         };
@@ -450,6 +453,7 @@ pub fn tick_begin() {
             REFUSED.fetch_add(1, Relaxed);
         }
         let slept = before.elapsed().as_micros() as u64;
+        crate::host::note_hitch_us(crate::host::HITCH_REFLEX, slept);
         SLEEPS.fetch_add(1, Relaxed);
         SLEPT_US.fetch_add(slept, Relaxed);
         LONGEST_US.fetch_max(slept, Relaxed);
@@ -473,8 +477,10 @@ pub fn tick_end() {
 /// a tick's second flip, nothing.
 pub fn frame_built() {
     let frame = TICK.load(Relaxed);
-    if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
-        NOT_BEGUN.fetch_add(1, Relaxed);
+    if frame != 0 {
+        if FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
+            NOT_BEGUN.fetch_add(1, Relaxed);
+        }
     }
 }
 

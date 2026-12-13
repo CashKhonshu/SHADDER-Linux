@@ -1,64 +1,328 @@
 //! `LARP_F16_NATIVE`: the console's 16-bit float results, narrowed from the
 //! f32 the lowering computes them in, by a shorter sequence that gives the
-//! same bits as the emulation (`Lower::f16_bits`) for every input.
+//! same bits as the emulation (`Lower::f16_emulated`) for every input.
 //!
 //! What the emulation costs: 43 operations per narrowing (round to nearest
 //! even; 27 toward zero), most of them the path of results below the
 //! smallest normal half (a variable shift with a sticky bit and a tie test),
 //! and the infinity, overflow and NaN selects.
 //!
-//! Why not the host's own 16-bit conversion (`fptrunc` to `half`, SM 6.2
-//! native 16-bit types): nothing in D3D fixes how it rounds. The translator
-//! already found the legacy conversion (`f32tof16`) rounding toward zero on
-//! NVIDIA, AMD and WARP where the console rounds to nearest even; whether
-//! half denormals survive and which NaN comes out are not fixed either. So a
-//! bare native conversion cannot be shown bit-identical for every input, and
-//! is not emitted (see `LARP-BUILD-NOTES.md`, 6 Dec, for what would prove it
-//! on the card). The short form below uses only operations whose result D3D
-//! fixes exactly: integer arithmetic, bit casts, `Round_ne` / `Round_z` (to
-//! an integer, exact by definition) and `fptoui` of an integer-valued float
-//! under 2^11. It needs no device feature beyond what every translation
-//! already needs (SM 6.6).
+//! The short form uses only operations whose result D3D fixes exactly:
+//! integer arithmetic, bit casts, `Round_ne` / `Round_z` (to an integer,
+//! exact by definition) and `fptoui` of an integer-valued float under 2^11.
+//! It needs no device feature beyond SM 6.6. (When VODKA's `FAST_FP` path is
+//! active, `Lower::f16_bits` keeps its 1-op `legacyF32ToF16` fast path.)
 //!
-//! The short form, on `a` = |x| bits:
-//! - normal halves: as the emulation, `(a - 0x3800_0000 + 0xFFF + lsb) >> 13`
-//!   (toward zero: `(a - 0x3800_0000) >> 13`), an overflow to infinity
-//!   (toward zero: to 0x7BFF, infinity itself kept);
-//! - below the smallest normal half (a < 0x3880_0000): `fptoui(round(f))`,
-//!   with `f` the float whose bits are `a + 0x0C00_0000`: |x| * 2^24 exactly
-//!   (the exponent field moved up by 24, never past 136), rounded to an integer
-//!   as the mode says; that integer is the half's bits (1024 is the smallest
-//!   normal half, 0x400, which is right). An f32 denormal gives a value under
-//!   2^-102 there, so 0, as the emulation's flush;
-//! - NaN: the emulation's own NaN (the payload's top 10 bits, quieted);
-//! - the sign or'ed back.
-//!
-//! Results that are already a half (`exact`: max, min, med3, max3, min3,
-//! floor, ceil, trunc, rndne, with no output modifier; clamp keeps them one)
-//! skip the rounding: `(a - 0x3800_0000) >> 13`, and `fptoui(f)` without the
-//! round. These equal the emulation for every f32 that is a half, an
-//! infinity or a NaN; the f32 those operations give is always one of these
-//! (D3D: min/max return an operand, the rounding operations are exact).
-//!
-//! Modes (unset, `0`, `off`: today's translation byte for byte):
-//! - `1`: the short form at every narrowing. Part of the shader cache's key
-//!   (`larp_shader::SWITCHES`). GIMZZY's `report` (counts by producing
-//!   operation) and its exact form for results that are already a half are
-//!   not ported: every narrowing takes the rounded short form.
-//!
-//! Ported from GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later).
+//! Modes (unset, `1`, `on`: short exact form by default; `0`, `off`: 43-op emulation):
+//! - `report`: emulation unchanged; every narrowing the lowering emits is
+//!   counted by its producing operation, per program and in total.
+//! - `1` (default): the short exact form (19–24 ops) at every non-`FAST_FP`
+//!   narrowing; the same counts.
 
-/// `LARP_F16_NATIVE`, read once: `1` (or `on`) takes the short form; anything else is
-/// today's emulation.
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::Mutex;
+
+use crate::native::HwStage;
+
+/// The mode of [`f16_native`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum F16Native {
+    Off,
+    Report,
+    Live,
+}
+
+impl F16Native {
+    /// The switch's value for this mode.
+    pub fn name(self) -> &'static str {
+        match self {
+            F16Native::Off => "0",
+            F16Native::Report => "report",
+            F16Native::Live => "1",
+        }
+    }
+}
+
+/// The mode of a switch value (`None`: unset -> ON by default); the second is
+/// the value when it is none of the known ones (then off).
+fn parse(v: Option<&str>) -> (F16Native, Option<String>) {
+    let Some(v) = v else {
+        return (F16Native::Live, None);
+    };
+    let v = v.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "0" | "off" => (F16Native::Off, None),
+        "report" => (F16Native::Report, None),
+        "" | "1" | "on" => (F16Native::Live, None),
+        _ => (F16Native::Off, Some(v)),
+    }
+}
+
+/// The switch as set (read once), and the value it was set to when that is
+/// none of the known ones (then off).
+pub fn f16_native_setting() -> (F16Native, Option<&'static str>) {
+    static SET: std::sync::OnceLock<(F16Native, Option<&'static str>)> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        let v = std::env::var_os("LARP_F16_NATIVE");
+        let (mode, unknown) = parse(v.as_ref().map(|v| v.to_string_lossy()).as_deref());
+        (mode, unknown.map(|u| &*Box::leak(u.into_boxed_str())))
+    })
+}
+
+/// The mode translations run in (`LARP_F16_NATIVE`).
+pub fn f16_native() -> F16Native {
+    f16_native_setting().0
+}
+
+/// Whether translations take the short form: the only value that changes
+/// the DXIL, so the only one in the shader cache's key.
 pub fn f16_native_live() -> bool {
-    static LIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *LIVE.get_or_init(|| parse(std::env::var("LARP_F16_NATIVE").ok().as_deref()))
+    f16_native() == F16Native::Live
 }
 
-fn parse(v: Option<&str>) -> bool {
-    v.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on"))
+/// Operations per narrowing (code count, before the clean-up passes): the
+/// emulation, and the short form (rounded; exact).
+pub const OPS_EMULATED: [u64; 2] = [43, 27];
+pub const OPS_SHORT: [u64; 2] = [24, 22];
+pub const OPS_SHORT_EXACT: u64 = 19;
+
+/// One kind's narrowings in a lowering.
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct Kind {
+    pub sites: u64,
+    /// Of them: results that are already a half (the exact form).
+    pub exact: u64,
+    /// Of them: rounded toward zero (MODE, or `v_cvt_pkrtz`).
+    pub rtz: u64,
+    /// Operations emitted at them (counted in the module).
+    pub ops: u64,
+    /// Of them: taken in the short form (`1`), else kept in the emulation.
+    pub short: u64,
+    /// The per-site code counts of the two forms at them: emulation, short form.
+    pub code: [u64; 2],
 }
 
+impl Kind {
+    fn merge(&mut self, k: &Kind) {
+        self.sites += k.sites;
+        self.exact += k.exact;
+        self.rtz += k.rtz;
+        self.ops += k.ops;
+        self.short += k.short;
+        self.code[0] += k.code[0];
+        self.code[1] += k.code[1];
+    }
+}
+
+/// A lowering's narrowings by producing operation.
+#[derive(Default, Clone, Debug)]
+pub(crate) struct Sites {
+    pub by_kind: BTreeMap<String, Kind>,
+}
+
+impl Sites {
+    pub fn add(&mut self, kind: &str, exact: bool, rtz: bool, short: bool, ops: u64) {
+        let k = match self.by_kind.get_mut(kind) {
+            Some(k) => k,
+            None => self.by_kind.entry(kind.to_owned()).or_default(),
+        };
+        k.sites += 1;
+        k.exact += u64::from(exact);
+        k.rtz += u64::from(rtz);
+        k.ops += ops;
+        k.short += u64::from(short);
+        k.code[0] += OPS_EMULATED[usize::from(rtz)];
+        k.code[1] += if exact { OPS_SHORT_EXACT } else { OPS_SHORT[usize::from(rtz)] };
+    }
+
+    fn total(&self) -> Kind {
+        let mut t = Kind::default();
+        for k in self.by_kind.values() {
+            t.merge(k);
+        }
+        t
+    }
+}
+
+thread_local! {
+    /// The lowerings of the program being emitted on this thread (several forms may be
+    /// tried): by a hash of their DXIL, so the one that stands is the one counted.
+    static ATTEMPTS: RefCell<Vec<(u64, Sites)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn dxil_key(dxil: &[u8]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    dxil.hash(&mut h);
+    h.finish()
+}
+
+/// Before a program's forms are tried.
+pub(super) fn begin() {
+    if f16_native() != F16Native::Off {
+        ATTEMPTS.with_borrow_mut(Vec::clear);
+    }
+}
+
+/// A lowering that produced `dxil`, with its narrowings.
+pub(super) fn attempt(dxil: &[u8], sites: Sites) {
+    if f16_native() != F16Native::Off {
+        let key = dxil_key(dxil);
+        ATTEMPTS.with_borrow_mut(|a| a.push((key, sites)));
+    }
+}
+
+struct Program {
+    hash: u64,
+    stage: HwStage,
+    sites: Sites,
+}
+
+#[derive(Default)]
+struct Tally {
+    seen: HashSet<u64>,
+    programs: u64,
+    total: Sites,
+    with_sites: Vec<Program>,
+    /// Programs whose standing form was not found among the attempts (the last one taken).
+    unmatched: u64,
+}
+
+static TALLY: Mutex<Option<Tally>> = Mutex::new(None);
+
+/// The program (hash `hash`, of `stage`) was emitted as `dxil`: its standing
+/// lowering's narrowings counted, once per program.
+pub(super) fn settle(hash: u64, stage: HwStage, dxil: &[u8]) {
+    if f16_native() == F16Native::Off {
+        return;
+    }
+    let key = dxil_key(dxil);
+    let (sites, matched) = ATTEMPTS.with_borrow_mut(|a| {
+        let found = a.iter().rposition(|(k, _)| *k == key);
+        let r = match found {
+            Some(i) => (a.swap_remove(i).1, true),
+            None => (a.pop().map(|x| x.1).unwrap_or_default(), false),
+        };
+        a.clear();
+        r
+    });
+    let mut t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+    let t = t.get_or_insert_with(Tally::default);
+    if !t.seen.insert(hash) {
+        return;
+    }
+    t.programs += 1;
+    t.unmatched += u64::from(!matched);
+    for (name, k) in &sites.by_kind {
+        t.total.by_kind.entry(name.clone()).or_default().merge(k);
+    }
+    if !sites.by_kind.is_empty() {
+        t.with_sites.push(Program { hash, stage, sites });
+    }
+}
+
+fn kinds_text(s: &Sites) -> String {
+    let mut kinds: Vec<(&String, &Kind)> = s.by_kind.iter().collect();
+    kinds.sort_by(|a, b| b.1.sites.cmp(&a.1.sites).then(a.0.cmp(b.0)));
+    kinds
+        .iter()
+        .map(|(name, k)| format!("{name} {}", k.sites))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The tally as one line (`None` with the switch off): narrowings by
+/// producing operation, how many the short form takes, the operations
+/// emitted and the top 20 programs by narrowings.
+pub fn summary() -> Option<String> {
+    let mode = f16_native();
+    if mode == F16Native::Off {
+        return None;
+    }
+    let t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+    let empty = Tally::default();
+    let t = t.as_ref().unwrap_or(&empty);
+    let total = t.total.total();
+    let [emulated, short] = total.code;
+    let mut top: Vec<&Program> = t.with_sites.iter().collect();
+    top.sort_by(|a, b| b.sites.total().sites.cmp(&a.sites.total().sites).then(a.hash.cmp(&b.hash)));
+    let top: Vec<String> = top
+        .iter()
+        .take(20)
+        .map(|p| format!("{:016x} {:?} {}", p.hash, p.stage, p.sites.total().sites))
+        .collect();
+    Some(format!(
+        "f16 narrowing (LARP_F16_NATIVE={}, {}): programs translated this run {} ({} with a narrowing{}); \
+         narrowings {} (exact-valued {}, toward zero {}); would be replaced {}, replaced {}, kept in the emulation 0 \
+         (no reason left: every kind has an exact short form); operations at them emitted {} (emulation {} / short \
+         form {} by the per-site code count); by producing operation: {}; top 20 programs by narrowings (hash stage \
+         count): {}",
+        mode.name(),
+        if mode == F16Native::Live { "short exact form emitted" } else { "count only, output unchanged" },
+        t.programs,
+        t.with_sites.len(),
+        if t.unmatched > 0 { format!(", {} counted from their last form tried", t.unmatched) } else { String::new() },
+        total.sites,
+        total.exact,
+        total.rtz,
+        total.sites,
+        total.short,
+        total.ops,
+        emulated,
+        short,
+        if t.total.by_kind.is_empty() { "none".to_owned() } else { kinds_text(&t.total) },
+        if top.is_empty() { "none".to_owned() } else { top.join("; ") },
+    ))
+}
+
+/// One line per program translated this run with a narrowing, most first
+/// (`larp translate` prints them with the switch set).
+pub fn program_lines() -> Vec<String> {
+    if f16_native() == F16Native::Off {
+        return Vec::new();
+    }
+    let t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(t) = t.as_ref() else { return Vec::new() };
+    let mut ps: Vec<&Program> = t.with_sites.iter().collect();
+    ps.sort_by(|a, b| b.sites.total().sites.cmp(&a.sites.total().sites).then(a.hash.cmp(&b.hash)));
+    ps.iter()
+        .map(|p| {
+            let k = p.sites.total();
+            format!(
+                "f16 narrowing  {:016x} {:?}: {} (exact-valued {}, toward zero {}, short {}, ops {}): {}",
+                p.hash,
+                p.stage,
+                k.sites,
+                k.exact,
+                k.rtz,
+                k.short,
+                k.ops,
+                kinds_text(&p.sites)
+            )
+        })
+        .collect()
+}
+
+/// Producing operations whose f32 result is always a half (or an infinity or
+/// a NaN) when no output modifier scales it.
+pub(crate) const EXACT_KINDS: &[&str] = &[
+    "v_max_f16",
+    "v_min_f16",
+    "v_max3_f16",
+    "v_min3_f16",
+    "v_med3_f16",
+    "v_trunc_f16",
+    "v_floor_f16",
+    "v_ceil_f16",
+    "v_rndne_f16",
+    "v_pk_max_f16",
+    "v_pk_min_f16",
+];
+
+/// CPU models of the two emitted sequences, operation for operation as
+/// `Lower::f16_emulated` and `Lower::f16_short` emit them (u32 wrapping
+/// arithmetic; shifts as the hardware takes them, by the low 5 bits).
 #[cfg(test)]
 pub(crate) mod model {
     pub fn emulated(x: u32, rtz: bool) -> u32 {
@@ -145,15 +409,18 @@ pub(crate) mod model {
 #[cfg(test)]
 mod tests {
     use super::model::{emulated, short};
-    use super::parse;
+    use super::{F16Native, parse};
 
     #[test]
-    fn the_switch_parses_or_stays_off() {
-        assert!(!parse(None));
-        assert!(!parse(Some("0")));
-        assert!(!parse(Some("report")));
-        assert!(parse(Some(" 1 ")));
-        assert!(parse(Some("on")));
+    fn the_switch_parses_with_live_default() {
+        assert_eq!(parse(None).0, F16Native::Live);
+        assert_eq!(parse(Some("0")).0, F16Native::Off);
+        assert_eq!(parse(Some("off")).0, F16Native::Off);
+        assert_eq!(parse(Some(" Report ")).0, F16Native::Report);
+        assert_eq!(parse(Some("1")).0, F16Native::Live);
+        let (mode, unknown) = parse(Some("yes"));
+        assert_eq!(mode, F16Native::Off);
+        assert_eq!(unknown.as_deref(), Some("yes"));
     }
 
     /// The f32 of half `h`, exactly, built in f64 (independent of both forms).

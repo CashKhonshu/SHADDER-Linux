@@ -1,29 +1,35 @@
-# Rust / Cargo build outputs
 /target/
-**/target/
+/dist/
+/Run-Bench.ps1
+node_modules/
+/apps/launcher/src-tauri/target/
+/apps/launcher/dist/
+/launcher/src-tauri/target/
+/launcher/dist/
 
-# Local game/shader files (never commit per docs/asset-policy.md)
-/shaders/
-/engine-v4/
-*.dxil
-*.exe
-*.dll
-*.pdb
-*.res
-*.nvph
 *.log
-
-# User runtime configs, saves & caches
-shadder-config.ini
-dilih.toml
-data/
-logs/
-cache/
+*.part
 *.zip
-*.7z
+*.dll
+*.exe
+*.pdb
+*.dmp
+*.mdmp
+*.rpf
+*.xvd
+*.xs
 
-# OS / Editor
-.DS_Store
-Thumbs.db
-.vscode/
-.idea/
+# Local runtime downloads and game-derived data.
+/D3D12/
+/dlss/
+/fsr/
+/streamline/
+/sdl3-license.txt
+/.cache/
+/cache/
+/data/
+/dumps/
+/game/
+/logs/
+/saves/
+/storage/

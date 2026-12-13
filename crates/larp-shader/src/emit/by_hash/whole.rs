@@ -2,6 +2,33 @@
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 &[
+    // CS_ShadowRenderTiledMiscCB (8 x 16 threads: one 16 x 16-pixel tile of checkerboarded
+    // local-light shadows per group, two console waves). Its stripped form (deep
+    // `without_skips`, the two host waves exchanging) translates but stands on an RTX 5070 Ti
+    // (driver 621.24) as 16 x 16-pixel blocks in every local-light shadow (issue #391: the
+    // "staircase" tiles); leaving the program out of the run (LARP_LEAVE_OUT) removes them,
+    // and the plain, PPPC and CBPPPC variants left out change nothing in the same scene.
+    // As the console runs it, with each thread carrying two console lanes, the wave-wide
+    // values (the first lane's tile word at 0x70-0xfc, `s_bcnt1` of VCC at 0x2adc and 0x4cf8
+    // deciding the extra depth samples, the flag-word epilogue at 0x54b4-0x555c) are the
+    // whole console wave's with no exchange.
+    (0x804b342cb4b9d1e9, Rule::LanePairs),
+
+    // These ten unreplaced tile writers have independent console waves and no guest LDS.
+    // Keep paired lanes for their 64-lane ballots without block-wide rendezvous.
+    // Preserve the guarded stripped fallback if pairing is ever refused. The six
+    // previously changed by #432 deliberately retain their separate policy.
+    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
+    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
+    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
+    (0x65de113e23fa4fdd, Rule::LanePairs), // CS_ShadowRenderTiledMisc
+    (0x466ec41d3f9d24c0, Rule::LanePairs), // CS_ShadowRenderTiledMiscPPPC
+    (0x56f3bf2d9388e5a7, Rule::LanePairs), // CS_ShadowRenderTiledMiscCBPPPC
+    (0x240cb516c1af0bc3, Rule::LanePairs), // CS_ShadowRenderTiledMiscHair
+    (0xb4b0427232707598, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairPPPC
+    (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
+    (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
+
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:
     // - 0x7128-0x7364: six reductions over all 64 lanes (`s_or_saveexec_b64 s16, -1`, DPP
@@ -19,29 +46,9 @@
     // by lanes 32-63 against entries 32-63 only, and two paths through one tile.
     (0x0a5ecfee6b79e13b, Rule::WaveWide),
     // CS_GenerateShadowMasks and CS_GenerateShadowMasks_Raytraced: the wave-wide values of
-    // CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b) at other offsets (the list loop's step
-    // of 64 at 0x7598 / 0x7530, the first-lane atomics from 0x77fc / 0x776c, ends at 0x7c20 /
-    // 0x7b90).
+    // CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b) at other offsets.
     (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
     (0x12b0_005a_30bc_18a9, Rule::WaveWide),
-    // The deferred lighting pass that writes the lit picture (1920 x 1088 RGBA16F, 240 x 136
-    // groups of 8 x 8: one console wave a tile). Found from a frame capture (community patch,
-    // nullpaste.org/rAgI_uV_eEkj): without a rule the picture had flat 8 x 4-pixel blocks (one
-    // host wave of 32 lanes, half the tile) left unlit in shadowed and lit places alike. Not read
-    // from its code: the rule is tried first, and the translation goes on as before if it does
-    // not take.
-    (0xf0c9_1b4d_2578_f5bf, Rule::WaveWide),
-    // The one 64-lane program among the ray-traced local shadows' trace passes (its siblings
-    // 07c93bfb77fecebb, 96ccb14ef981fd85, 0e64f14fae060d04, 002e93a6cc2aa355 and
-    // dbdbf36298727135 have replacements; e6ac855a4cddb16d is a 32-lane program). One console
-    // wave of 64 an 8 x 8 tile (64 x 1 x 1, indirect over a tile list): its lanes' ballots,
-    // reductions and first-lane reads decide for the tile, and it writes the tile's word of the
-    // per-light grid (11520 x 136, R32) the light passes read to take a flat value or an atlas
-    // slot. Without a rule it was taken last of all with each host wave on its own: each 8 x 4
-    // half decided for the tile, and the half that wrote last left the other half's pixels flat
-    // (8 x 4 blocks in local lights' shadows with ray-traced local shadows above Low). Same
-    // source.
-    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
@@ -237,4 +244,25 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+
+    // megafist-dragon, VODKA #468, via recompdev/tequila 94e3ef88.
+    // CS_RTConstantCostShadowsTileClassificationNormalCones (8 x 8 threads, one console wave): the
+    // classifier of the constant-cost RT local shadows (`rt_local_shadows` medium and above), one
+    // thread per 2 x 2 tiles (16 x 16 render pixels). Without a rule it comes out in the per-half-wave
+    // form on 32-lane hosts (its waterfall reads at 0x2510-0x252c fail the allocation-idiom check).
+    (0x2620_6188_6907_2a85, Rule::WaveWide),
+    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (8 x 8 threads: one 8 x 8-pixel tile per console
+    // wave), same path. 0x1308-0x1330: `s_bcnt1_i32_b64` of VCC choose the whole tile's path ("some
+    // pixel needs a ray", "every pixel is below the cut-off"); a half-wave would choose for its four
+    // rows alone.
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
+
+    // VGLALALA/vodka-rdna #39 (c72843e4).
+    // CS_RayPrePass_Opaque_SSR and CS_RayPrePass_Alpha, the screen-space reflections' ray
+    // pre-passes (car paint, glass). Run stripped on a host of 32-lane waves, their masks came
+    // out in 4x4 stair-steps: small square blocks in reflections. Run as the console runs them,
+    // every skip kept and the two host waves exchanging, the squares were gone (frontier
+    // 96e6ddc, larp PR #4059; via SousaTrashBin/larp 959b4f0).
+    (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
+    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
 ]

@@ -24,6 +24,41 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
+/// Final spin-wait margin before a frame-wait deadline (`1.5 ms`), absorbing
+/// Windows `sleep()` timer overshoot (~0.5–1.5 ms) for smooth 30/40/60 FPS cap
+/// frame pacing.
+const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+
+/// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
+/// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
+fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
+    if wait.is_zero() {
+        return (Duration::ZERO, Duration::ZERO);
+    }
+    if wait > SPIN_MARGIN {
+        (wait - SPIN_MARGIN, SPIN_MARGIN)
+    } else {
+        (Duration::ZERO, wait)
+    }
+}
+
+/// Hybrid sleep + `SPIN_MARGIN` spin tail wait; returns immediately when
+/// `wait` is zero.
+fn sleep_then_spin(wait: Duration) {
+    if wait.is_zero() {
+        return;
+    }
+    let Some(deadline) = Instant::now().checked_add(wait) else {
+        return;
+    };
+    let (coarse, _) = sleep_spin_split(wait);
+    if !coarse.is_zero() {
+        std::thread::sleep(coarse);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
 
 struct Clock {
     start: Instant,
@@ -36,10 +71,105 @@ static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Don't shorten a frame-start interval to catch up after a late frame (`LARP_EVEN_PACING`, on unless `0`).
-fn even_pacing() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_EVEN_PACING").map_or(true, |v| v.trim() != "0"))
+/// Target total FPS ceiling (including generated frames) when frame generation
+/// is active (`LARP_FG_FPS_CAP`, e.g. `30`, `40`, `60`; `0` or unset = off).
+fn fg_fps_cap() -> u32 {
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = std::env::var("LARP_FG_FPS_CAP")
+            .ok()
+            .and_then(|v| {
+                let s = v.trim();
+                if s.is_empty() || s.eq_ignore_ascii_case("off") || s == "0" {
+                    None
+                } else {
+                    s.parse::<u32>().ok()
+                }
+            })
+            .unwrap_or(0);
+        if cap > 0 {
+            tracing::info!(
+                fg_fps_cap = cap,
+                "frame generation output FPS cap: {cap} fps (LARP_FG_FPS_CAP)"
+            );
+        }
+        cap
+    })
+}
+
+fn fg_native_interval(base: Duration, fg_cap: u32, generated_each: u32) -> Duration {
+    if fg_cap == 0 || generated_each == 0 {
+        return base;
+    }
+    let total_mult = u64::from(generated_each) + 1;
+    let ns = (1_000_000_000u64.saturating_mul(total_mult)) / u64::from(fg_cap);
+    base.max(Duration::from_nanos(ns))
+}
+
+fn active_generated_each() -> u32 {
+    let dlss_fsr = crate::dlssfg::generated_each();
+    if dlss_fsr > 0 {
+        return dlss_fsr;
+    }
+    crate::xefg::status().map_or(0, |(_, shown)| shown.saturating_sub(1))
+}
+
+pub(crate) fn effective_interval() -> Duration {
+    fg_native_interval(clock_interval(), fg_fps_cap(), active_generated_each())
+}
+/// Live `frame_rate` override from F10 (`larp_hle::settings::asking`, issue #219):
+/// `(interval_us, until_frame)`. When the title commits a live `frame_rate` change,
+/// its `frame_settings_apply_display_q` reads the previous value and calls
+/// `SetFrameIntervalX` with the stale interval right before committing the new
+/// block. Applying the new interval immediately and correcting any stale
+/// `SetFrameIntervalX` during that commit window eliminates the 1-change lag.
+static LIVE_OVERRIDE_US: AtomicU64 = AtomicU64::new(0);
+static LIVE_OVERRIDE_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Applies a live `frame_rate` cap from the layer's F10 settings menu immediately
+/// and shields the clock against the title's stale `SetFrameIntervalX` calls
+/// emitted during the same settings commit (#219).
+pub fn apply_live_fps(fps: Option<u32>) {
+    let Some(fps) = fps.filter(|&f| f > 0) else {
+        LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
+        LIVE_OVERRIDE_UNTIL.store(0, Ordering::Relaxed);
+        return;
+    };
+    let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
+    let until = FRAME.load(Ordering::Relaxed).saturating_add(4);
+    LIVE_OVERRIDE_US.store(us, Ordering::Relaxed);
+    LIVE_OVERRIDE_UNTIL.store(until, Ordering::Release);
+    let interval = Duration::from_micros(us);
+    tracing::info!(fps, ?interval, "frame interval: applied live frame_rate setting");
+    set_clock_interval(interval);
+}
+
+fn set_clock_interval(interval: Duration) {
+    // A new interval starts from now, after the last tick handed out.
+    let first = LAST
+        .iter()
+        .map(|t| t.load(Ordering::Relaxed))
+        .max()
+        .unwrap_or(0);
+    *clock() = Some(Clock {
+        start: Instant::now(),
+        interval,
+        first,
+    });
+}
+
+fn effective_interval_us(asked_us: u32) -> Duration {
+    let override_us = LIVE_OVERRIDE_US.load(Ordering::Relaxed);
+    if override_us != 0 && FRAME.load(Ordering::Relaxed) <= LIVE_OVERRIDE_UNTIL.load(Ordering::Acquire) {
+        return Duration::from_micros(override_us);
+    }
+    if override_us != 0 {
+        LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
+    }
+    match asked_us {
+        0 => SIXTIETH,
+        us => Duration::from_micros(u64::from(us)),
+    }
 }
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
@@ -56,25 +186,9 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
-        0 => SIXTIETH,
-        us => Duration::from_micros(u64::from(us)),
-    };
-    tracing::info!(?interval, "frame interval: asked by the title");
-    // A new interval starts from now, after the last tick handed out.
-    let first = LAST
-        .iter()
-        .map(|t| t.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
-    *clock() = Some(Clock {
-        start: Instant::now(),
-        interval,
-        first,
-    });
-    if even_pacing() {
-        *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
+    let interval = effective_interval_us(length);
+    tracing::info!(?interval, asked_us = length, "frame interval: asked by the title");
+    set_clock_interval(interval);
     S_OK
 }
 
@@ -145,20 +259,16 @@ pub(crate) extern "system" fn wait(
     let origin = kind == ORIGIN;
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
-    let interval = clock_interval();
+    let base_interval = clock_interval();
+    let interval = if origin { effective_interval() } else { base_interval };
     // A poll: its time is up before the clock's next tick can come.
     let _timed = crate::framewaits::call(if limit < interval {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
     });
-    // A blocking wait for an event that has happened since the last wait
-    // for it ended (a frame took longer than a tick) ends at once, on the
-    // tick that passed: sleeping on to the next one cost 17 ms of every
-    // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
-    // time-out shorter than a tick) answer as before.
-    let even = origin && limit >= interval && even_pacing();
-    let target = if even {
+    let fg_capped = origin && interval > base_interval && limit >= interval;
+    let target = if fg_capped {
         let target = LAST_BEGIN
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -168,37 +278,26 @@ pub(crate) extern "system" fn wait(
     } else {
         None
     };
-    if !even
+    // A blocking wait for an event that has happened since the last wait
+    // for it ended (a frame took longer than a tick) ends at once, on the
+    // tick that passed: sleeping on to the next one cost 17 ms of every
+    // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
+    // time-out shorter than a tick) answer as before.
+    if !fg_capped
         && limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
         tick -= 1;
         wait = Duration::ZERO;
     }
-    crate::framewaits::slept(wait.min(limit).as_micros() as u64);
-    let precise_sleep = |dur: Duration| {
-        if dur.is_zero() {
-            return;
-        }
-        const SPIN_LEAD: Duration = Duration::from_micros(1500);
-        const YIELD_LEAD: Duration = Duration::from_micros(250);
-        let target = Instant::now() + dur;
-        if dur > SPIN_LEAD {
-            std::thread::sleep(dur - SPIN_LEAD);
-        }
-        while let Some(left) = target.checked_duration_since(Instant::now()) {
-            if left > YIELD_LEAD {
-                std::thread::yield_now();
-            } else {
-                std::hint::spin_loop();
-            }
-        }
-    };
+    let wait_us = wait.min(limit).as_micros() as u64;
+    crate::framewaits::slept(wait_us);
+    crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
     let hr = if wait > limit {
-        precise_sleep(limit);
+        sleep_then_spin(limit);
         TIMEOUT
     } else {
-        precise_sleep(wait);
+        sleep_then_spin(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         if let Some(target) = target {
             let now = Instant::now();
@@ -224,8 +323,8 @@ pub(crate) extern "system" fn wait(
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
+        crate::cardmem::pressure_tick(frame);
         crate::stall::start();
-        crate::cpusample::start();
         crate::reflex::submit_begin();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
@@ -259,4 +358,55 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleep_spin_split_keeps_zero_overhead_and_caps_spin_tail_at_1500us() {
+        assert_eq!(sleep_spin_split(Duration::ZERO), (Duration::ZERO, Duration::ZERO));
+        assert_eq!(
+            sleep_spin_split(Duration::from_micros(500)),
+            (Duration::ZERO, Duration::from_micros(500))
+        );
+        assert_eq!(
+            sleep_spin_split(Duration::from_micros(1500)),
+            (Duration::ZERO, Duration::from_micros(1500))
+        );
+        assert_eq!(
+            sleep_spin_split(Duration::from_micros(1501)),
+            (Duration::from_micros(1), Duration::from_micros(1500))
+        );
+        assert_eq!(
+            sleep_spin_split(SIXTIETH),
+            (Duration::from_micros(16_667 - 1500), Duration::from_micros(1500))
+        );
+
+        let t0 = Instant::now();
+        sleep_then_spin(Duration::ZERO);
+        assert!(t0.elapsed() < Duration::from_millis(5));
+
+        sleep_then_spin(Duration::MAX);
+    }
+
+    #[test]
+    fn live_fps_override_absorbs_stale_title_set_interval_during_commit() {
+        let saved_frame = FRAME.load(Ordering::Relaxed);
+        FRAME.store(100, Ordering::Relaxed);
+
+        // Live 30 -> 60 change: stale 33.333ms from the title during commit is overridden to 16.667ms.
+        apply_live_fps(Some(60));
+        assert_eq!(effective_interval_us(33_333), Duration::from_micros(16_667));
+        // Live 60 -> 30 change: stale 16.667ms is overridden to 33.333ms.
+        apply_live_fps(Some(30));
+        assert_eq!(effective_interval_us(16_667), Duration::from_micros(33_333));
+        // Once the commit window passes, the title's own SetFrameIntervalX takes effect normally.
+        FRAME.store(105, Ordering::Relaxed);
+        assert_eq!(effective_interval_us(25_000), Duration::from_micros(25_000));
+
+        apply_live_fps(None);
+        FRAME.store(saved_frame, Ordering::Relaxed);
+    }
 }
