@@ -1,76 +1,78 @@
-# SHADDER v10.0 — Next-Gen PC Runtime & Launcher
+# SHADDER Linux
 
-**SHADDER v10.0** is a high-performance Windows PC runtime and modern glassmorphic launcher engineered for crisp **>= 720p / 800p internal rendering**, full **DLSS, Intel XeSS 3.0 & AMD FSR 3.1.6** upscaling with **2x / 3x / 4x Multi-Frame Generation** (including RTX 20 & 30 series GPUs), disciplined **6 GB & 8 GB VRAM streaming**, and **Ultimate Edition + Trainer Mod Menu** support out of the box.
+An **unofficial Linux port of [SHADDER](https://github.com/shadder6/SHADDER)**. It runs the official Windows SHADDER engine through [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) and Proton, with a setup script, a terminal settings menu and a launcher made for Linux.
 
-- **Latest Release Download:** https://github.com/shadder6/SHADDER/releases/tag/v10.0
-- **Official Website:** https://shadder6.github.io/website/
-- **Community Discord:** https://discord.gg/wyNFTC5TtH
-
----
-
-## Key Features in v10.0
-
-- **>= 720p / 800p Internal Base Render:** Tuned for sharp `1280x800 -> 1920x1200` (16:10) and `1280x720 -> 1920x1080` (16:9) internal rendering on Quality mode instead of blurry 540p scaling.
-- **All-In-One Upscaling & Multi-Frame Gen:** Supports NVIDIA DLSS (with Auto-INT8 2x/3x/4x MFG on RTX 20/30/40/50 and zero popup overlay), Intel XeSS 3.0 (SR + XeFG + XeLL), and AMD FSR 3.1.6.
-- **HDR-Safe Anti-Flashbang Sharpening:** AMD RCAS & CAS sharpening with strict fp16 radiance clamping to prevent bright sunlit auto-exposure spikes and RGB edge halos.
-- **6 GB / 8 GB Dense-City VRAM Optimization:** Proportional texture category streaming with geometry protection, tightened 6 GB placement caps, 32 MiB D3D12MA texture pools, and `<9 GiB` RT acceleration structure memory minimization.
-- **CPU & Streaming Engine Upgrades:** Hardware BMI2 BC7 texture decoding, `libdeflate 1.27` DirectStorage decompression, longest-first multi-threaded command recording, batched root-UAVs, AVX2 spatial audio DSP, and 95 replacement shaders.
-- **True Glassmorphic In-Game Overlays (~0.01 ms GPU cost):** Alpha-blended F9 Telemetry HUD (Compact & Expanded) and F10 Settings & Controls Menu with zero black corner borders, blended artwork inspector, live key rebinding, live First-Person View (`F7`) + FOV slider, and permanent header-bar `F5 Restart` / `F6 Exit` buttons.
-- **Unlocked Extras & Mod Menu:** Ultimate Edition & Vice City Pack unlocked by default, plus 1-click toggleable Trainer Mod Menu support.
+> All credit for SHADDER itself (engine, shaders, launcher, overlays) goes to the **[SHADDER team](https://github.com/shadder6/SHADDER)** and the contributors listed in [CREDITS.md](CREDITS.md). This fork only adds the Linux tooling. Please report engine bugs that also happen on Windows upstream, and Linux-specific problems here.
+>
+> - Upstream repository: https://github.com/shadder6/SHADDER
+> - Upstream releases: https://github.com/shadder6/SHADDER/releases
+> - Official website: https://shadder6.github.io/website/
+> - Community Discord: https://discord.gg/wyNFTC5TtH
 
 ---
 
-## Quickstart & One-Time NVIDIA Driver Setup
+## What this port adds
 
-1. Download **`SHADDER-v10.0-Windows.zip`** from [GitHub Releases](https://github.com/shadder6/SHADDER/releases/tag/v10.0) and extract it onto an SSD.
-2. Run **`Shadder.exe`** and select your legal `game_scarlett_master.exe`.
-3. **One-Time NVIDIA 1 GB Shader Heap Setup (NVIDIA GPUs only):**
-   - On first launch, **`Shadder.exe` will automatically detect NVIDIA GPUs and prompt you once** to apply the **NVIDIA 1 GB Shader Heap** driver profile (`shadder-v10-engine.exe nvprofile`).
-   - Click **Yes** and accept the Windows Administrator prompt once — this prevents NVIDIA driver shader-heap crashes and persists permanently in your driver profile (you only ever need to do it once; it can also be triggered anytime under **Tools & Telemetry -> Apply NVIDIA 1 GB Shader Heap**).
-4. *(Recommended, one-time)* Click **Pre-Warm & Compile Pipelines** in **Tools & Telemetry** so shaders compile upfront.
-5. Select your hardware preset (`6 GB Laptop`, `8 GB Mid-Range`, or `12 GB+ High-End`) and click **PLAY**.
+- **`setup.sh`:** downloads the official SHADDER v11.0 Windows release from upstream's GitHub, verifies its SHA-256 and installs the engine runtime (DLSS, FSR, XeSS, Streamline, D3D12, SDL3, replacement shaders). **No vendor DLLs or game files are stored in this repository.**
+- **`settings.sh`:** a terminal menu (arrow keys + Enter) for the game path, Proton, Wine prefix, resolution, upscaler, upscaler mode and frame generation. It accepts the game's `.exe` or just its folder, and auto-detects your newest GE-Proton.
+- **`launch.sh`:** starts the engine through `umu-run` with the same settings the Windows launcher passes. On Wayland it enables Wine's Wayland driver so the mouse is captured properly, and it saves a log of every run in `logs/`.
+- **`build-linux.sh`** (optional): cross-compiles the engine from source with `cargo-xwin`.
 
----
+It is **not a native Linux build**: the Windows engine runs through Proton's Direct3D 12 → Vulkan translation (vkd3d-proton).
 
-## In-Game Hotkeys
+## Quick start
+
+Requirements: `umu-launcher`, a Proton install (GE-Proton recommended), `curl`, `unzip`, `sha256sum`, and your own legally obtained copy of the game.
+
+```bash
+git clone https://github.com/CashKhonshu/SHADDER-Linux.git
+cd SHADDER-Linux
+./setup.sh      # download the engine runtime (~385 MB)
+./settings.sh   # point it at your game_scarlett_master.exe (or its folder)
+./launch.sh
+```
+
+The full guide (settings, building, performance tips, troubleshooting) is in **[README-LINUX.md](README-LINUX.md)**.
+
+## Performance example
+
+Measured on my PC in one outdoor spot in the city, SHADDER v11.0, **default settings with ray tracing on**, from the F9 overlay:
+
+| Component | |
+|---|---|
+| GPU | AMD Radeon RX 9060 XT 8 GB |
+| CPU | AMD Ryzen 5 5600X (6 cores) |
+| RAM | 32 GB |
+| OS / Kernel | Arch Linux, kernel 7.3.7 |
+| Driver | Mesa 26.3.1 (RADV) |
+| Proton | GE-Proton11-18 via umu-launcher 1.4.4 |
+| Desktop | Hyprland (Wayland) |
+
+| Settings (1920x1080 output, XeSS Quality = 1280x720 render) | Avg FPS | 1% low |
+|---|---|---|
+| Default, ray tracing on, frame generation off | ~30 | ~12–13 |
+| Same, **Texture detail: 1 level down** (F10) | ~32 | **~22** |
+| Same, ray tracing off (`LARP_RT=off`, lighting breaks, not recommended) | ~36 | ~15 |
+
+GPU usage is at 100% and VRAM is nearly full (~6.3 of 6.7 GB) on this 8 GB card, so the GPU is the limit. On 8 GB cards, *Texture detail: 1 level down* is the most useful setting for smoothness. Expect somewhat lower performance than on Windows, mostly from the D3D12 → Vulkan translation and AMD's ray tracing on Linux.
+
+## In-game hotkeys (SHADDER v11)
 
 | Key | Action |
 |---|---|
-| `F9` | Cycle Glassmorphic Performance HUD (Off -> Compact -> Expanded) |
-| `F10` | Open / Close Glassmorphic Settings & Controls Menu |
-| `F5` *(inside F10)* | Quick Restart Game cleanly (or click **F5 Restart** in the header bar) |
-| `F6` *(inside F10)* | Quick Exit Game cleanly (or click **F6 Exit** in the header bar) |
-| `F7` | Toggle First-Person View live |
-| `F8` | Cycle Vehicle Camera Auto-Center (`Auto` / `Off` / `On`) |
-| `F11` | Toggle Borderless Fullscreen (16:10 / 16:9 / 21:9) |
-| `[` / `]` | Adjust Mouse Aim Sensitivity live |
+| `F9` | Performance overlay (compact / expanded) |
+| `F10` | SHADDER settings menu (upscaler, frame generation, visuals, restart / exit) |
+| `F8` | WorldSmith mod menu |
+| `F7` | First-person view |
 
----
+## Known issues
 
-## Building From Source (Windows x64)
+- **The protagonist's mouth renders wrong** on AMD/RADV (stuck open on v10, twitching on v11). NPCs are fine, and the same PC renders it correctly on Windows. It's engine-side under vkd3d-proton and has been reported upstream.
 
-### 1. Build the Rust Engine (`shadder-v10-engine.exe`)
-Requires Rust (see `rust-toolchain.toml`) and MSVC Build Tools (x64):
-```powershell
-cargo build --release -p larp
-```
-Output binary: `target\release\shadder-v10-engine.exe`
+## Source code and building
 
-### 2. Build the WPF Launcher (`Shadder.exe`)
-Requires Windows .NET Framework 4.x (`csc.exe`, built into Windows 10/11):
-```powershell
-powershell -ExecutionPolicy Bypass -File shadder-launcher\build-launcher.ps1
-```
+The source in this repository is upstream's latest published SHADDER source (currently v10.0; v11's source isn't public yet), plus the Linux scripts. `setup.sh` always installs the official prebuilt engine; `./build-linux.sh` is only needed if you want to build it yourself. For the original Windows build instructions, see the [upstream README](https://github.com/shadder6/SHADDER#readme).
 
----
+## Legal notice
 
-## Legal Notice
-This repository contains source code only. No copyrighted game executables, game assets, or proprietary third-party SDK binaries are included in this repository — users must supply their own legal game files.
-
-## Linux (experimental Proton support)
-
-A community-maintained Linux launcher/build path is documented in
-[README-LINUX.md](README-LINUX.md). It runs the Windows engine through
-umu/Proton; it is not a native Linux build. Third-party runtime DLLs and game
-files are not included. See that guide for build, setup, licensing and
-troubleshooting details.
+This repository contains source code and scripts only. No copyrighted game executables, game assets or proprietary third-party SDK binaries are included. You must supply your own legal game files. The vendor runtimes downloaded by `setup.sh` (NVIDIA, AMD, Intel) keep their own licenses. This is an unofficial community port, not affiliated with or endorsed by the SHADDER team.
