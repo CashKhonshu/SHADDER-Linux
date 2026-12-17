@@ -66,3 +66,11 @@ powershell -ExecutionPolicy Bypass -File shadder-launcher\build-launcher.ps1
 
 ## Legal Notice
 This repository contains source code only. No copyrighted game executables, game assets, or proprietary third-party SDK binaries are included in this repository — users must supply their own legal game files.
+
+## Linux (experimental Proton support)
+
+A community-maintained Linux launcher/build path is documented in
+[README-LINUX.md](README-LINUX.md). It runs the Windows engine through
+umu/Proton; it is not a native Linux build. Third-party runtime DLLs and game
+files are not included. See that guide for build, setup, licensing and
+troubleshooting details.

@@ -33,3 +33,7 @@ node_modules/
 /logs/
 /saves/
 /storage/
+
+# Local Linux/Proton configuration and runtime assets.
+/config.sh
+/engine/
